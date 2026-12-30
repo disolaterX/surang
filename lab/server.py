@@ -208,6 +208,32 @@ def refusals():
     done = server(f"{INSTALL} /new/surang", check=False)
     server("systemctl stop squatter")
     step("a tunnel port used by a live app is refused", done.returncode == 1 and "20005" in done.stdout, done.stdout.strip().splitlines()[-1])
+    interruptions(before)
+
+
+def interruptions(before):
+    slow = '#!/bin/sh\\n[ "$*" != "reload nginx" ] || sleep 4\\nexec /usr/bin/systemctl "$@"\\n'
+    server(f"mkdir /lab/slow; printf '{slow}' > /lab/slow/systemctl; chmod +x /lab/slow/systemctl")
+
+    def cut(signal):
+        start = f"import os, signal; [signal.signal(s, signal.SIG_DFL) for s in (1, 2, 13, 15)]; os.setsid(); os.execvp('bash', ['bash', '-c', 'exec {INSTALL} /new/surang'])"
+        return server(f"PATH=/lab/slow:$PATH python3 -c \"{start}\" > /tmp/cut.txt 2>&1 & pid=$!; for n in $(seq 300); do grep -q 'then reload' /tmp/cut.txt && break; sleep 0.1; done; sleep 1.5; "
+                      f"kill -{signal} -- -$pid; wait $pid; echo status $?; cat /tmp/cut.txt", check=False).stdout
+
+    for signal in ("HUP", "INT", "TERM"):
+        said = cut(signal)
+        good, changes = same(before, value(SNAPSHOT))
+        step(f"SIG{signal} during the nginx reload is rolled back", good and "status 0" not in said and "putting everything back" in said, changes or said.splitlines()[0])
+    done = server(f"set -o pipefail; {INSTALL} /new/surang | head -5", check=False)
+    good, changes = same(before, value(SNAPSHOT))
+    step("an install whose output is cut off is rolled back", good and done.returncode != 0, changes or f"status {done.returncode}")
+    cut("KILL")
+    again = server(f"{INSTALL} /new/surang").stdout
+    third = server(f"{INSTALL} /new/surang").stdout
+    step("an install after a killed one checks and reloads nginx, once", "then reload nginx" in again and "then reload nginx" not in third, again.strip().splitlines()[-2])
+    server("/deploy/uninstall.sh")
+    good, changes = same(before, value(SNAPSHOT))
+    step("and it can be removed", good, changes)
 
 
 def limits():

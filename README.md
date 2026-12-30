@@ -61,7 +61,8 @@ surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem 
 ```
 
 If nginx already has ports 80 and 443, `deploy/install.sh` puts surang behind it as a systemd service, and
-`deploy/uninstall.sh` removes exactly what it added. Try `deploy/install.sh --dry-run` first.
+`deploy/uninstall.sh` removes exactly what it added. Try `deploy/install.sh --dry-run` first. Run the uninstaller
+before you delete the certificate: nginx does not start with a site whose certificate is gone.
 
 ### Your machine
 
