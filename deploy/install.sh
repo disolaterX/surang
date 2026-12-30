@@ -109,10 +109,13 @@ done)
 work=$(mktemp -d)
 changed=()
 made=()
+reloading=
 service_was=$(systemctl is-active surang || true)
 finish() {
     code=$?
     trap - EXIT
+    trap '' HUP INT PIPE TERM
+    set +e
     if [ $code -ne 0 ] && [ -z "$dry" ] && [ $((${#changed[@]} + ${#made[@]})) -gt 0 ]; then
         echo "failed, putting everything back" >&2
         for ((i = ${#changed[@]} - 1; i >= 0; i--)); do
@@ -133,11 +136,18 @@ finish() {
             systemctl daemon-reload
             systemctl reset-failed surang 2>/dev/null || true
         fi
+        if [ -n "$reloading" ]; then
+            nginx -t -q && systemctl reload nginx
+        fi
     fi
     rm -rf "$work"
     exit $code
 }
 trap finish EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 141' PIPE
+trap 'exit 143' TERM
 
 known() {
     [ -f $MANIFEST ] && grep -Fxq "$1" $MANIFEST
@@ -279,8 +289,12 @@ if [ "$service_was" != active ] || [ -n "$restart" ]; then
     fi
 fi
 
+if [ -z "$dry" ] && { ! cmp -s "$work/nginx.conf" $SITE || [ ! -L $SITE_LINK ]; }; then
+    sed -i '/^reloaded /d' $MANIFEST
+fi
 put "$work/nginx.conf" $SITE 0644
 reload=$replaced
+known "reloaded $SITE_LINK" || reload=1
 if [ ! -L $SITE_LINK ]; then
     reload=1
     echo "create link $SITE_LINK -> $SITE"
@@ -296,7 +310,9 @@ if [ -n "$reload" ]; then
         nginx -t -q || die "nginx refused the new site and was not reloaded"
         stolen=$(default_site)
         [ -z "$stolen" ] || die "surang would become the default site for port $stolen, in front of the sites that are there. nginx was not reloaded"
+        reloading=1
         systemctl reload nginx
+        record "reloaded $SITE_LINK"
     fi
 fi
 

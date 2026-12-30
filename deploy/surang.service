@@ -15,7 +15,7 @@ UMask=0077
 ExecStartPre=/usr/bin/install -m 0600 ${CREDENTIALS_DIRECTORY}/token ${CREDENTIALS_DIRECTORY}/cert.pem ${CREDENTIALS_DIRECTORY}/key.pem ${RUNTIME_DIRECTORY}
 ExecStart=/usr/local/bin/surang relay --domain @DOMAIN@ --token-file ${RUNTIME_DIRECTORY}/token --cert ${RUNTIME_DIRECTORY}/cert.pem --key ${RUNTIME_DIRECTORY}/key.pem --link @LINK@ --http 127.0.0.1:@HTTP_PORT@ --behind-proxy --ports @PORTS@ --status 127.0.0.1:@STATUS_PORT@
 Restart=on-failure
-RestartSec=2
+RestartSec=10
 
 CPUQuota=50%
 CPUWeight=20

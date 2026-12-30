@@ -23,7 +23,7 @@ esac
 while read -r kind path; do
     case $kind in
         link) [ ! -e "$path" ] || [ -L "$path" ] || die "$path is no longer the link that was installed. Move it away and run this again. Nothing changed." ;;
-        directory | token) ;;
+        directory | token | reloaded) ;;
         *)
             if [ -e "$path" ] && ! grep -Fxq "$(sha256sum <"$path" | cut -d' ' -f1) $path" $MANIFEST; then
                 die "$path was changed after the installation. Move it away and run this again. Nothing changed."
@@ -46,7 +46,10 @@ if [ -e /etc/systemd/system/surang.service ]; then
     run systemctl disable --now surang
 fi
 tac $MANIFEST | while read -r kind path; do
-    [ "$kind" = directory ] || run rm -f "$path"
+    case $kind in
+        directory | reloaded) ;;
+        *) run rm -f "$path" ;;
+    esac
 done
 run systemctl daemon-reload
 if [ -z "$dry" ]; then
