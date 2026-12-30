@@ -1,0 +1,351 @@
+namespace surang.config
+
+priv const MAX_FILE: u64 = 1048576
+priv const MAX_SECRET_FILE: u64 = 4096
+priv const READABLE_BY_OTHERS: u16 = 36
+priv const RELAY_PORT: u16 = 7000
+
+/// What is wrong with a setting. `line` is 0 when it does not come from a file.
+@derive(Eq, Show)
+pub struct Fault {
+    pub line: u64 = 0
+    pub why: str
+}
+
+pub struct File {
+    pub relay: str = ""
+    pub ca: str = ""
+    pub token_file: str = ""
+    pub tunnels: Vec<surang.client.Tunnel> = []
+}
+
+@derive(Eq, Show)
+pub struct Address {
+    pub host: str
+    pub port: u16
+}
+
+priv struct Setting {
+    key: str
+    value: toml.Value
+    line: u64
+}
+
+priv struct Draft {
+    name: str
+    line: u64
+    settings: Vec<Setting>
+}
+
+pub fn parse_port(text: str) -> u16 fails { Fault } {
+    let n = std.num.parse_u64(text) catch { _ => fail Fault { why: "`$text` is not a port number" } }
+    if text.starts_with("+") { fail Fault { why: "`$text` is not a port number" } }
+    if n == 0 || n > 65535 { fail Fault { why: "port $text is not between 1 and 65535" } }
+    n.to_u16()
+}
+
+priv fn parse_address(text: str, port: u16) -> Address fails { Fault } {
+    let raw: [u8] = text
+    let bare = if text.starts_with("[") { raw.find_byte(0, raw.len(), ']') } else { raw.find_byte(0, raw.len(), ':') }
+    let from: u64 = if text.starts_with("[") { 1 } else { 0 }
+    let colon = if from == 1 && bare < raw.len() { bare + 1 } else { bare }
+    if from >= bare || (from == 1 && bare == raw.len()) { fail Fault { why: "`$text` is not an address like HOST:PORT" } }
+    let host: str = text[from..bare].clone()
+    let bad = try std.sys.dns_validate_host(host)
+    if bad.is_err() || host.contains("/") { fail Fault { why: "`$text` is not an address like HOST:PORT" } }
+    if colon == raw.len() { return Address { host, port } }
+    if raw[colon] != ':' { fail Fault { why: "`$text` is not an address like HOST:PORT" } }
+    Address { host, port: parse_port(text[colon + 1..])? }
+}
+
+pub fn parse_relay(text: str) -> Address fails { Fault } { parse_address(text, RELAY_PORT)? }
+
+/// Reads `PORT` or `HOST:PORT`.
+pub fn parse_target(text: str) -> Address fails { Fault } {
+    if !text.contains(":") {
+        let port = parse_port(text) catch { Fault { .. } => fail Fault { why: "`$text` is not a target: write PORT or HOST:PORT" } }
+        return Address { host: "localhost", port }
+    }
+    parse_address(text, 0)?
+}
+
+priv fn located(path: str, dir: str) -> str needs { std.sys.Env } {
+    if path.starts_with("~/") {
+        if std.sys.home_dir() is .Some(home) { return std.path.join(home, path[2..].clone()) }
+    }
+    if dir.is_empty() || std.path.is_abs(path) { path.clone() } else { std.path.join(dir, path) }
+}
+
+/// Reads a token or key from a file that only its owner may read.
+pub fn read_secret(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    let text = try {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        if stat.mode & READABLE_BY_OTHERS != 0 {
+            fail Fault { why: "other users can read $path; run: chmod 600 $path" }
+        }
+        std.sys.Fs.read_regular_bounded(path, MAX_SECRET_FILE)?.to_str()?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: "cannot read $path: ${kind.message()}" }
+        std.Malformed { .. } => fail Fault { why: "$path does not hold plain text" }
+        Fault { line, why } => fail Fault { line, why }
+    }
+    text.trim()
+}
+
+priv fn knows(kind: surang.wire.Kind, key: str) -> bool {
+    match key {
+        "allow" | "limit" => !(kind is .Private)
+        "shared" => kind is .Http | .Tcp
+        "port" => kind is .Tcp | .Udp
+        "login" | "host" => kind is .Http
+        "key_file" => kind is .Private
+        _ => false
+    }
+}
+
+/// Sets one option of a tunnel from its text, for the command line and `surang.toml` alike.
+pub fn apply(mut t: surang.client.Tunnel, key: str, value: str) needs { std.sys.Fs } fails { Fault } {
+    if !knows(t.spec.kind, key) { fail Fault { why: "`$key` is not a setting of this kind of tunnel" } }
+    match key {
+        "port" => { t.spec.port = parse_port(value)? }
+        "login" => {
+            if surang.auth.login_flaw(value) is .Some(why) { fail Fault { why } }
+            t.spec.login = value.clone()
+        }
+        "host" => { t.spec.host = if value == "rewrite" { t.target() } else { value.clone() } }
+        "allow" => {
+            let block = try surang.cidr.parse(value)
+            if block.is_err() { fail Fault { why: "`$value` is not an address or a block like 203.0.113.0/24" } }
+            t.spec.allow.push(value.clone())
+        }
+        "limit" => {
+            t.spec.limit = surang.pace.parse(value) catch { _ => fail Fault { why: "`$value` is not a speed like 500KB or 5MB" } }
+        }
+        "shared" => { t.spec.shared = true }
+        _ => { t.spec.key = read_secret(value)? }
+    }
+}
+
+pub fn tunnel(kind: surang.wire.Kind, name: str, target: str) -> surang.client.Tunnel fails { Fault } {
+    let to = parse_target(target)?
+    let known = if kind is .Http | .Private { name.clone() } else { "" }
+    surang.client.Tunnel { spec: surang.wire.Spec { kind, name: known }, target_host: to.host, target_port: to.port }
+}
+
+pub fn check(t: surang.client.Tunnel) fails { Fault } {
+    if t.spec.flaw() is .Some(why) { fail Fault { why } }
+}
+
+priv fn at_line<T>(move got: Result<T, Fault>, line: u64) -> T fails { Fault } {
+    match move got {
+        .Ok(x) => x
+        .Err(e) => fail Fault { line, why: e.why }
+    }
+}
+
+priv fn line_of(text: str, at: u64) -> u64 {
+    let line: u64 = 1
+    let raw: [u8] = text
+    for c in raw[..at] {
+        if c == '\n' { line += 1 }
+    }
+    line
+}
+
+priv fn text_of(s: Setting) -> str fails { Fault } {
+    match s.value {
+        .Str(v) => v.clone()
+        _ => fail Fault { line: s.line, why: "`${s.key}` must be text in quotes" }
+    }
+}
+
+priv fn number_or_text(s: Setting) -> str fails { Fault } {
+    match s.value {
+        .Int(v) => "$v"
+        .Str(v) if s.key != "port" => v.clone()
+        _ => fail Fault { line: s.line, why: "`${s.key}` must be a port number" }
+    }
+}
+
+priv fn texts_of(s: Setting, dir: str) -> Vec<str> needs { std.sys.Env } fails { Fault } {
+    match s.key {
+        "port" => [number_or_text(s)?]
+        "key_file" => [located(text_of(s)?, dir)]
+        "shared" => match s.value {
+            .Bool(on) => if on { ["true"] } else { [] }
+            _ => fail Fault { line: s.line, why: "`shared` must be true or false" }
+        }
+        "allow" => {
+            let .Array(items) = s.value else { fail Fault { line: s.line, why: "`allow` must be a list like [\"203.0.113.0/24\"]" } }
+            let texts: Vec<str> = []
+            for item in items {
+                let .Str(v) = item else { fail Fault { line: s.line, why: "`allow` must hold addresses in quotes" } }
+                texts.push(v.clone())
+            }
+            texts
+        }
+        _ => [text_of(s)?]
+    }
+}
+
+priv fn is_kind(key: str) -> bool { key is "http" | "tcp" | "udp" | "private" }
+
+priv fn kind_of(key: str) -> surang.wire.Kind {
+    match key {
+        "http" => .Http
+        "tcp" => .Tcp
+        "udp" => .Udp
+        _ => .Private
+    }
+}
+
+priv fn build(d: Draft, dir: str) -> surang.client.Tunnel needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let main: Option<u64> = .None
+    for i in 0..d.settings.len() {
+        if is_kind(d.settings[i].key) {
+            if main is .Some(_) { fail Fault { line: d.settings[i].line, why: "[tunnel.${d.name}] can be only one of http, tcp, udp or private" } }
+            main = .Some(i)
+        }
+    }
+    let .Some(first) = main else { fail Fault { line: d.line, why: "[tunnel.${d.name}] needs one of http, tcp, udp or private, such as http = 3000" } }
+    let kind = kind_of(d.settings[first].key)
+    let target = number_or_text(d.settings[first])?
+    let t = at_line(try tunnel(kind, d.name, target), d.settings[first].line)?
+    for i in 0..d.settings.len() {
+        if i == first { continue }
+        let s: view Setting = d.settings[i]
+        if !knows(kind, s.key) { fail Fault { line: s.line, why: "unknown setting `${s.key}` in [tunnel.${d.name}]" } }
+        for text in texts_of(s, dir)? {
+            apply(mut t, s.key, text) catch { Fault { why, .. } => fail Fault { line: s.line, why: "${s.key}: $why" } }
+        }
+    }
+    at_line(try check(t), d.line)?
+    t
+}
+
+priv fn draft(mut drafts: Vec<Draft>, name: str, line: u64) -> u64 {
+    for i in 0..drafts.len() {
+        if drafts[i].name == name { return i }
+    }
+    drafts.push(Draft { name: name.clone(), line, settings: [] })
+    drafts.len() - 1
+}
+
+priv fn place(path: Vec<str>, move value: toml.Value, line: u64, mut file: File, mut drafts: Vec<Draft>) fails { Fault } {
+    if value is .Table { .. } && path.len() < 3 {
+        let .Table(entries) = move value else { return }
+        for e in move entries {
+            let deeper = path.clone()
+            deeper.push(e.key.clone())
+            place(deeper, e.value.clone(), line, mut file, mut drafts)?
+        }
+        return
+    }
+    let last = path[path.len() - 1].clone()
+    if path.len() == 3 && path[0] == "tunnel" {
+        let i = draft(mut drafts, path[1], line)
+        drafts[i].settings.push(Setting { key: move last, value: move value, line })
+        return
+    }
+    let s = Setting { key: move last, value: move value, line }
+    if path.len() > 1 { fail Fault { line, why: "unknown setting `${std.text.join(path, ".")}`" } }
+    match s.key {
+        "relay" => { file.relay = text_of(s)? }
+        "ca" => { file.ca = text_of(s)? }
+        "token_file" => { file.token_file = text_of(s)? }
+        _ => fail Fault { line, why: "unknown setting `${s.key}`; at the top there are relay, ca and token_file" }
+    }
+}
+
+/// Reads the text of a `surang.toml` that lies in `dir`.
+pub fn parse(text: str, dir: str) -> File needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let doc = toml.parse_cst_bytes_with(text, .V1_0) catch {
+        toml.Error { line, msg, .. } => fail Fault { line, why: "not valid TOML: $msg" }
+    }
+    let file = File {}
+    let drafts: Vec<Draft> = []
+    for section in doc.sections {
+        let head: Vec<str> = [k.name.clone() for k in section.header_keys]
+        let header = line_of(text, section.header_line_span.start)
+        if section.kind is .ArrayTable || (head.len() > 0 && (head[0] != "tunnel" || head.len() > 2)) {
+            fail Fault { line: header, why: "unknown section [${std.text.join(head, ".")}]; tunnels are written as [tunnel.NAME]" }
+        }
+        if head.len() == 2 { let _ = draft(mut drafts, head[1], header) }
+        for item in section.items {
+            let .Entry(entry) = item else { continue }
+            let line = line_of(text, entry.key_span.start)
+            let path = head.clone()
+            for k in entry.keys { path.push(k.name.clone()) }
+            let written: view str = text[entry.value_span.start..entry.value_span.end]
+            let table = toml.parse_with("v = $written", .V1_0) catch { toml.Error { msg, .. } => fail Fault { line, why: "not valid TOML: $msg" } }
+            let value = table.get("v") ?? fail Fault { line, why: "not valid TOML" }
+            place(path, move value, line, mut file, mut drafts)?
+        }
+    }
+    file.token_file = if file.token_file.is_empty() { "" } else { located(file.token_file, dir) }
+    file.ca = if file.ca.is_empty() { "" } else { located(file.ca, dir) }
+    for d in drafts { file.tunnels.push(build(d, dir)?) }
+    file
+}
+
+pub fn read(path: str) -> File needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let text = try { std.sys.Fs.read_regular_bounded(path, MAX_FILE)?.to_str()? } catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: kind.message() }
+        std.Malformed { .. } => fail Fault { why: "the file is not UTF-8 text" }
+    }
+    parse(text, std.path.parent(path) ?? "")?
+}
+
+/// `./surang.toml`, else the one in `~/.config/surang`, if there is any.
+pub fn find() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    for path in ["surang.toml", located("~/.config/surang/surang.toml", "")] {
+        if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
+    }
+    .None
+}
+
+priv fn first_of(texts: [str]) -> str {
+    for t in texts {
+        if !t.is_empty() { return t.clone() }
+    }
+    ""
+}
+
+priv fn setting(name: str) -> str needs { std.sys.Env } {
+    let found = std.sys.Env.var(name) ?? ""
+    found.trim()
+}
+
+/// The token from `flag` (a file), `SURANG_TOKEN` or `fallback` (a file), whichever comes first.
+pub fn token(flag: str, fallback: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let given = setting("SURANG_TOKEN")
+    let token = if !flag.is_empty() {
+        read_secret(flag)?
+    } else if !given.is_empty() {
+        given
+    } else if !fallback.is_empty() {
+        read_secret(fallback)?
+    } else {
+        fail Fault { why: "no token: set SURANG_TOKEN or give --token-file FILE" }
+    }
+    if surang.auth.token_flaw(token) is .Some(why) { fail Fault { why: "the token $why; `surang token` makes a good one" } }
+    token
+}
+
+/// Joins `flags` with the environment and `file`, in that order of strength. The tunnels are those of `flags`.
+pub fn resolve(move flags: File, move file: File) -> surang.client.Options needs { std.sys.Fs, std.sys.Env } fails { Fault } {
+    let relay = first_of([flags.relay, setting("SURANG_RELAY"), file.relay])
+    if relay.is_empty() { fail Fault { why: "no relay: give --relay HOST, set SURANG_RELAY or write relay = \"HOST\" in surang.toml" } }
+    let to = parse_relay(relay)?
+    let ca = first_of([flags.ca, setting("SURANG_CA"), file.ca])
+    if !ca.is_empty() && !(std.sys.Fs.exists(ca) ?? false) { fail Fault { why: "there is no certificate file $ca" } }
+    surang.client.Options {
+        relay_host: to.host,
+        relay_port: to.port,
+        ca: if ca.is_empty() { .None } else { .Some(ca) },
+        token: token(flags.token_file, file.token_file)?,
+        tunnels: flags.tunnels,
+        reaches: [],
+        inspect: .None,
+    }
+}

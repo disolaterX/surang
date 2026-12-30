@@ -1,6 +1,392 @@
 namespace surang
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("surang 0.1.0")
-    0
+priv const VERSION: str = "0.1.0"
+priv const NEAR: u64 = 3
+
+priv struct Flag {
+    name: str
+    value: str = ""
+    help: str
+}
+
+priv struct Command {
+    name: str
+    usage: str
+    about: str
+    least: u64 = 0
+    most: u64 = 0
+    flags: str = ""
+}
+
+priv enum Order {
+    Relay(surang.relay.Options)
+    Client(surang.client.Options)
+    Print(str)
+}
+
+priv struct Given {
+    name: str
+    value: str
+}
+
+priv struct Line {
+    words: Vec<str>
+    flags: Vec<Given>
+}
+
+priv fn flags() -> Vec<Flag> {
+    [
+        Flag { name: "--login", value: "USER:PASSWORD", help: "ask visitors for a password" },
+        Flag { name: "--host", value: "NAME|rewrite", help: "Host header for the service; rewrite means its own address" },
+        Flag { name: "--allow", value: "CIDR", help: "let only these addresses in; may be repeated" },
+        Flag { name: "--limit", value: "SPEED", help: "bytes per second for the whole tunnel, like 5MB" },
+        Flag { name: "--shared", help: "split visitors with other clients that use the same name or port" },
+        Flag { name: "--inspect", value: "PORT", help: "show and replay requests on http://localhost:PORT" },
+        Flag { name: "--key-file", value: "FILE", help: "file with the key that both ends share" },
+        Flag { name: "--domain", value: "DOMAIN", help: "tunnels get names under this domain" },
+        Flag { name: "--cert", value: "FILE", help: "certificate chain for the domain (PEM)" },
+        Flag { name: "--key", value: "FILE", help: "its private key (PEM)" },
+        Flag { name: "--link", value: "ADDRESS", help: "where clients connect, 0.0.0.0:7000 by default" },
+        Flag { name: "--http", value: "ADDRESS", help: "where HTTP visitors connect, such as 0.0.0.0:80" },
+        Flag { name: "--https", value: "ADDRESS", help: "where HTTPS visitors connect, such as 0.0.0.0:443" },
+        Flag { name: "--behind-proxy", help: "trust the X-Forwarded headers of a proxy in front" },
+        Flag { name: "--ports", value: "FIRST-LAST", help: "ports for TCP and UDP tunnels, 20000-20099 by default" },
+        Flag { name: "--status", value: "ADDRESS", help: "status page and metrics, such as 127.0.0.1:7001" },
+        Flag { name: "--max-streams", value: "COUNT", help: "connections per client at once, 256 by default" },
+        Flag { name: "--relay", value: "HOST[:7000]", help: "your relay, else SURANG_RELAY or surang.toml" },
+        Flag { name: "--token-file", value: "FILE", help: "file with the token, else SURANG_TOKEN" },
+        Flag { name: "--ca", value: "FILE", help: "trust only this authority, else SURANG_CA" },
+    ]
+}
+
+priv fn commands() -> Vec<Command> {
+    [
+        Command {
+            name: "http",
+            usage: "surang http 3000 [NAME]",
+            about: "Give a local web service a public address",
+            least: 1,
+            most: 2,
+            flags: "--login --host --allow --limit --shared --inspect --relay --token-file --ca",
+        },
+        Command {
+            name: "tcp",
+            usage: "surang tcp 22 [PORT]",
+            about: "Give a local TCP service a public port",
+            least: 1,
+            most: 2,
+            flags: "--allow --limit --shared --relay --token-file --ca",
+        },
+        Command {
+            name: "udp",
+            usage: "surang udp 9000 [PORT]",
+            about: "Give a local UDP service a public port",
+            least: 1,
+            most: 2,
+            flags: "--allow --limit --relay --token-file --ca",
+        },
+        Command {
+            name: "private",
+            usage: "surang private 5432 NAME --key-file FILE",
+            about: "Offer a service only to those who have the key",
+            least: 2,
+            most: 2,
+            flags: "--key-file --relay --token-file --ca",
+        },
+        Command {
+            name: "reach",
+            usage: "surang reach NAME LOCAL_PORT --key-file FILE",
+            about: "Use a private tunnel on a port of this machine",
+            least: 2,
+            most: 2,
+            flags: "--key-file --relay --token-file --ca",
+        },
+        Command { name: "up", usage: "surang up [FILE]", about: "Start every tunnel in surang.toml", most: 1, flags: "--relay --token-file --ca" },
+        Command { name: "check", usage: "surang check [FILE]", about: "Check surang.toml and show what up would start", most: 1, flags: "--relay --token-file --ca" },
+        Command { name: "token", usage: "surang token", about: "Print a new random token" },
+        Command {
+            name: "relay",
+            usage: "surang relay --domain DOMAIN --cert FILE --key FILE",
+            about: "Run the relay on your server",
+            flags: "--domain --cert --key --token-file --link --http --https --behind-proxy --ports --status --max-streams",
+        },
+    ]
+}
+
+priv fn Command.takes(c: Command) -> Vec<Flag> {
+    let known = flags()
+    let mine: Vec<Flag> = []
+    for name in c.flags.split(" ") {
+        for f in known {
+            if f.name == name { mine.push(f.clone()) }
+        }
+    }
+    mine
+}
+
+priv fn padded(text: str, width: u64) -> str {
+    let out = text.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn overview() -> str {
+    let out = "surang gives a port on your machine a public address, through your own server.\n\n"
+    for c in commands() { out.push("  ${padded(c.name, 9)}${c.about}\n") }
+    out.push("\nStart with: surang http 3000 --relay tunnel.example.com\nMore about one command: surang help COMMAND\n")
+    out
+}
+
+priv fn help_for(c: Command) -> str {
+    let out = "${c.about}\n\n  ${c.usage}\n"
+    let takes = c.takes()
+    if takes.len() > 0 { out.push("\n") }
+    for f in takes {
+        let left = if f.value.is_empty() { f.name.clone() } else { "${f.name} ${f.value}" }
+        out.push("  ${padded(left, 24)}${f.help}\n")
+    }
+    if c.name == "http" || c.name == "tcp" || c.name == "udp" || c.name == "private" { out.push("\nThe service is PORT or HOST:PORT.\n") }
+    out
+}
+
+priv fn nearest(wrong: str, names: [str]) -> Option<str> {
+    let best: Option<str> = .None
+    let least = std.num.min(NEAR, wrong.len() / 2) + 1
+    for name in names {
+        if std.text.damerau_levenshtein(wrong, name, NEAR) is .Some(d) && d < least {
+            least = d
+            best = .Some(name.clone())
+        }
+    }
+    best
+}
+
+priv fn bad(why: str) -> surang.config.Fault { surang.config.Fault { why: why.clone() } }
+
+priv fn unknown(what: str, wrong: str, names: [str], or: str) -> surang.config.Fault {
+    let hint = if nearest(wrong, names) is .Some(near) { "did you mean $near?" } else { or.clone() }
+    bad("unknown $what $wrong; $hint")
+}
+
+priv fn read_line(c: Command, args: [str]) -> Line fails { surang.config.Fault } {
+    let line = Line { words: [], flags: [] }
+    let takes = c.takes()
+    let see = "see: surang help ${c.name}"
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: str = args[i].clone()
+        i += 1
+        if !arg.starts_with("-") || arg == "-" {
+            line.words.push(arg)
+            continue
+        }
+        let raw: [u8] = arg
+        let equals = raw.find_byte(0, raw.len(), '=')
+        let name: str = arg[..equals].clone()
+        let known: Option<Flag> = .None
+        for f in takes {
+            if f.name == name { known = .Some(f.clone()) }
+        }
+        let .Some(flag) = known else {
+            let names: Vec<str> = [f.name.clone() for f in takes]
+            fail unknown("option", name, names, see)
+        }
+        if flag.value.is_empty() {
+            if equals < raw.len() { fail bad("$name takes no value") }
+            line.flags.push(Given { name, value: "true" })
+        } else if equals < raw.len() {
+            line.flags.push(Given { name, value: arg[equals + 1..].clone() })
+        } else {
+            if i == args.len() || args[i].starts_with("--") { fail bad("$name needs a value: $name ${flag.value}") }
+            line.flags.push(Given { name, value: args[i].clone() })
+            i += 1
+        }
+    }
+    if line.words.len() < c.least { fail bad("${c.name} needs more: ${c.usage}") }
+    if line.words.len() > c.most { fail bad("${c.name} does not take `${line.words[c.most]}`: ${c.usage}") }
+    line
+}
+
+priv fn Line.last(l: Line, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for g in l.flags {
+        if g.name == name { found = .Some(g.value.clone()) }
+    }
+    found
+}
+
+priv fn Line.text(l: Line, name: str) -> str { l.last(name) ?? "" }
+
+priv fn Line.needed(l: Line, name: str, example: str) -> str fails { surang.config.Fault } {
+    l.last(name) ?? fail bad("$name is missing: $name $example")
+}
+
+priv fn about(name: str, move e: surang.config.Fault) -> surang.config.Fault { bad("$name: ${e.why}") }
+
+priv fn file_at(path: str) -> surang.config.File needs { std.sys.Fs, std.sys.Env } fails { surang.config.Fault } {
+    surang.config.read(path) catch {
+        e => fail bad(if e.line == 0 { "$path: ${e.why}" } else { "$path line ${e.line}: ${e.why}" })
+    }
+}
+
+priv fn found_file() -> surang.config.File needs { std.sys.Fs, std.sys.Env } fails { surang.config.Fault } {
+    if surang.config.find() is .Some(path) { file_at(path)? } else { surang.config.File {} }
+}
+
+priv fn flags_of(l: Line, move tunnels: Vec<surang.client.Tunnel>) -> surang.config.File {
+    surang.config.File { relay: l.text("--relay"), ca: l.text("--ca"), token_file: l.text("--token-file"), tunnels: move tunnels }
+}
+
+priv fn tunnel(l: Line, kind: surang.wire.Kind) -> surang.client.Tunnel needs { std.sys.Fs } fails { surang.config.Fault } {
+    let named = kind is .Http | .Private
+    let second = if l.words.len() > 1 { l.words[1].clone() } else { "" }
+    let t = surang.config.tunnel(kind, if named { second } else { "" }, l.words[0])?
+    if !named && !second.is_empty() { surang.config.apply(mut t, "port", second)? }
+    if kind is .Private { let _ = l.needed("--key-file", "FILE")? }
+    for g in l.flags {
+        let key = match g.name {
+            "--login" => "login"
+            "--host" => "host"
+            "--allow" => "allow"
+            "--limit" => "limit"
+            "--shared" => "shared"
+            "--key-file" => "key_file"
+            _ => continue
+        }
+        let set = try surang.config.apply(mut t, key, g.value)
+        if set is .Err(e) { fail about(g.name, e.clone()) }
+    }
+    surang.config.check(t)?
+    t
+}
+
+priv fn reach(l: Line) -> surang.client.Reach needs { std.sys.Fs } fails { surang.config.Fault } {
+    if !surang.wire.name_ok(l.words[0]) { fail bad("`${l.words[0]}` cannot be the name of a private tunnel") }
+    let key = surang.config.read_secret(l.needed("--key-file", "FILE")?)?
+    if surang.auth.token_flaw(key) is .Some(why) { fail bad("the key $why") }
+    surang.client.Reach { name: l.words[0].clone(), key, local_port: surang.config.parse_port(l.words[1])? }
+}
+
+priv fn from_file(l: Line) -> (str, surang.client.Options) needs { std.sys.Fs, std.sys.Env } fails { surang.config.Fault } {
+    let path = if l.words.len() > 0 { l.words[0].clone() } else {
+        surang.config.find() ?? fail bad("there is no surang.toml here or in ~/.config/surang")
+    }
+    let file = file_at(path)?
+    if file.tunnels.is_empty() { fail bad("$path has no tunnels: add one, such as [tunnel.demo] with http = 3000") }
+    let tunnels = std.mem.take(mut file.tunnels)
+    (path, surang.config.resolve(flags_of(l, move tunnels), move file)?)
+}
+
+priv fn summary(path: str, o: surang.client.Options) -> str {
+    let out = "$path is fine. surang up would connect to ${o.relay_host}:${o.relay_port} and start:\n"
+    for t in o.tunnels { out.push("  ${t.label()} for ${t.target()}\n") }
+    out
+}
+
+priv fn address(l: Line, name: str) -> Option<std.sys.SocketAddr> fails { surang.config.Fault } {
+    let .Some(text) = l.last(name) else { return .None }
+    .Some(std.sys.SocketAddr.parse(text) catch { _ => fail bad("$name: `$text` is not an address like 0.0.0.0:7000") })
+}
+
+priv fn port_range(text: str) -> (u16, u16) fails { surang.config.Fault } {
+    let ends = text.split("-")
+    if ends.len() != 2 { fail bad("--ports: `$text` is not a range like 20000-20099") }
+    let first = surang.config.parse_port(ends[0]) catch { e => fail about("--ports", e) }
+    let last = surang.config.parse_port(ends[1]) catch { e => fail about("--ports", e) }
+    if first > last { fail bad("--ports: $first is above $last") }
+    (first, last)
+}
+
+priv fn relay(l: Line) -> surang.relay.Options needs { std.sys.Fs, std.sys.Env } fails { surang.config.Fault } {
+    let domain = l.needed("--domain", "tunnel.example.com")?
+    for label in domain.split(".") {
+        if !surang.wire.name_ok(label) { fail bad("--domain: `$domain` is not a domain name in lowercase letters") }
+    }
+    let (first_port, last_port) = port_range(l.last("--ports") ?? "20000-20099")?
+    let streams = l.last("--max-streams") ?? "256"
+    let max_streams = std.num.parse_u64(streams) ?? 0
+    if max_streams == 0 { fail bad("--max-streams: `$streams` is not a count above 0") }
+    surang.relay.Options {
+        domain,
+        cert: l.needed("--cert", "FILE")?,
+        key: l.needed("--key", "FILE")?,
+        token: surang.config.token(l.text("--token-file"), "")?,
+        link: address(l, "--link")? ?? std.sys.SocketAddr.unspecified(7000),
+        http: address(l, "--http")?,
+        https: address(l, "--https")?,
+        behind_proxy: l.last("--behind-proxy") is .Some(_),
+        first_port,
+        last_port,
+        status: address(l, "--status")?,
+        max_streams,
+    }
+}
+
+priv fn new_token() -> str needs { std.sys.Random } fails { surang.config.Fault } {
+    std.enc.hex_str(std.sys.Random.bytes(32) catch { _ => fail bad("this system gives no random numbers") })
+}
+
+priv fn client(name: str, l: Line) -> surang.client.Options needs { std.sys.Fs, std.sys.Env } fails { surang.config.Fault } {
+    let tunnels: Vec<surang.client.Tunnel> = match name {
+        "http" => [tunnel(l, .Http)?]
+        "tcp" => [tunnel(l, .Tcp)?]
+        "udp" => [tunnel(l, .Udp)?]
+        "private" => [tunnel(l, .Private)?]
+        _ => []
+    }
+    let reaches: Vec<surang.client.Reach> = if name == "reach" { [reach(l)?] } else { [] }
+    let inspect: Option<u16> = if l.last("--inspect") is .Some(text) {
+        .Some(surang.config.parse_port(text) catch { e => fail about("--inspect", e) })
+    } else {
+        .None
+    }
+    let options = surang.config.resolve(flags_of(l, move tunnels), found_file()?)?
+    options.reaches = move reaches
+    options.inspect = inspect
+    options
+}
+
+priv fn understand(args: [str]) -> Order needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { surang.config.Fault } {
+    let all = commands()
+    let names: Vec<str> = [c.name.clone() for c in all]
+    if args.len() == 0 { fail bad("nothing to do; start with: surang help") }
+    let asks = args[0] == "help" || args[0] == "--help" || args[0] == "-h"
+    if asks && args.len() == 1 { return .Print(overview()) }
+    if args[0] == "--version" { return .Print("surang $VERSION\n") }
+    let name: str = if asks { args[1].clone() } else { args[0].clone() }
+    for c in all {
+        if c.name != name { continue }
+        let rest = args[1..]
+        for arg in rest {
+            if asks || arg == "--help" || arg == "-h" { return .Print(help_for(c)) }
+        }
+        let l = read_line(c, rest)?
+        return match name {
+            "relay" => .Relay(relay(l)?)
+            "token" => .Print("${new_token()?}\n")
+            "up" => .Client(from_file(l)?.1)
+            "check" => {
+                let (path, options) = from_file(l)?
+                .Print(summary(path, options))
+            }
+            _ => .Client(client(name, l)?)
+        }
+    }
+    fail unknown("command", name, names, "see: surang help")
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        let order = understand(std.os.args()) catch {
+            e => {
+                std.sys.Stdio.eprintln("surang: ${std.text.escape_term_hazards(e.why)}")
+                return 2
+            }
+        }
+        match move order {
+            .Relay(options) => surang.relay.run(options)
+            .Client(options) => surang.client.run(options)
+            .Print(text) => if (try std.sys.Stdio.write_out(text)).is_ok() { 0 } else { 1 }
+        }
+    }
 }

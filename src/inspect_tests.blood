@@ -1,0 +1,236 @@
+namespace surang.inspect
+
+layer Lab = { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live }
+
+const TICK: u64 = 2_000_000
+
+fn with_page(body: (mut Inspector, mut surang.net.Loop) -> ()) needs { std.test.Asserts, std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    surang.net.with_loop(false) { mut net =>
+        match move try Inspector.open(mut net, 0, ["https://demo.relay.test"]) {
+            .Ok(page) => {
+                let p = move page
+                body(mut p, mut net)
+            }
+            .Err(_) => std.test.fail_msg("no page")
+        }
+    }?
+}
+
+/// Sends `request` to the page and collects what comes back until the page closes.
+fn fetch(mut p: Inspector, mut net: surang.net.Loop, homes: [Vec<std.sys.SocketAddr>], request: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let i = (try net.dial(std.sys.SocketAddr.localhost(p.port()), false, std.sys.Clock.wall())).ok() ?? 0
+    net.slots[i].tx.push_str(request)
+    for _ in 0..500 {
+        pump(mut p, mut net, homes, i)
+        let _ = net.flush(i)
+        net.fill(i, 1_048_576)
+        if net.slots[i].ended || net.slots[i].broken { break }
+    }
+    let text = std.text.from_utf8_lossy(net.slots[i].rx)
+    net.close(i)
+    text
+}
+
+fn pump(mut p: Inspector, mut net: surang.net.Loop, homes: [Vec<std.sys.SocketAddr>], mine: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let _ = try net.wait(TICK)
+    while net.next() is .Some(slot) {
+        if slot != mine { p.turn(mut net, slot, homes, std.sys.Clock.now()) }
+    }
+}
+
+fn get(path: str) -> str { "GET $path HTTP/1.1\r\nHost: localhost:4040\r\n\r\n" }
+
+fn detail(p: Inspector, id: u64) -> str {
+    let port = place_of(p, id) ?? 0
+    std.json.encode(part_of(p.ring[port].response))
+}
+
+/// One whole exchange, cut into pieces of `size` bytes.
+fn talk(mut p: Inspector, tap: u64, request: [u8], response: [u8], size: u64) needs { std.sys.Clock } {
+    let at: u64 = 0
+    while at < request.len() {
+        p.asked(tap, request[at..std.num.min(at + size, request.len())], 1000)
+        at += size
+    }
+    at = 0
+    while at < response.len() {
+        p.answered(tap, response[at..std.num.min(at + size, response.len())], 5000)
+        at += size
+    }
+}
+
+test "exchanges are read from any pieces, one after another on a stream" {
+    provide { Lab } {
+        with_page() { mut p, mut _net =>
+            for size in [1u64, 7, 100_000] {
+                let tap = p.watch(0)
+                let from = p.newest
+                talk(mut p, tap, b"POST /a?b=<c> HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nCookie: k=v\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n", b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok", size)
+                talk(mut p, tap, b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n", b"HTTP/1.1 304 Not Modified\r\nContent-Length: 9\r\n\r\n", size)
+                talk(mut p, tap, b"HEAD /head HTTP/1.1\r\nHost: x\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n", size)
+                talk(mut p, tap, b"GET /close HTTP/1.1\r\nHost: x\r\n\r\n", b"HTTP/1.1 200 OK\r\n\r\nuntil the end", size)
+                p.unwatch(tap, true, 9000)
+                assert p.newest == from + 4
+                let i = place_of(p, from + 1) ?? 0
+                assert p.ring[i].method == "POST" && p.ring[i].path == "/a?b=<c>" && p.ring[i].status == 201 && p.ring[i].state == .Done && p.ring[i].took == 4000
+                let asked = part_of(p.ring[i].request)
+                assert asked.text == "hello world" && asked.whole && asked.size == 11 && asked.start.starts_with("POST ")
+                assert asked.headers.len() == 3 && asked.headers[2].secret && !asked.headers[0].secret
+                for n in 2..5u64 { assert p.ring[place_of(p, from + n) ?? 0].state == .Done }
+                assert part_of(p.ring[place_of(p, from + 4) ?? 0].response).text == "until the end"
+            }
+            assert p.taps.len() == 1
+        }?
+    }
+}
+
+test "an answer that breaks off, an upgrade and nonsense do not confuse the page" {
+    provide { Lab } {
+        with_page() { mut p, mut _net =>
+            let a = p.watch(0)
+            talk(mut p, a, b"GET /half HTTP/1.1\r\nHost: x\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nhalf", 9)
+            p.unwatch(a, true, 6000)
+            assert p.ring[1].state == .Cut
+            let b = p.watch(0)
+            talk(mut p, b, b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n", b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\x81\x02hi", 1000)
+            p.asked(b, b"\x81\x02hi", 7000)
+            p.unwatch(b, true, 7000)
+            assert p.ring[2].state == .Upgraded && p.ring[2].status == 101
+            let rng = std.rand.seeded(7)
+            for _ in 0..200 {
+                let t = p.watch(0)
+                if rng.below(2) == 0 { p.asked(t, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n", 1) }
+                for _ in 0..4 {
+                    let noise = std.rand.stream_bytes(rng.next(), rng.below(400))
+                    if rng.below(2) == 0 { p.asked(t, noise, 1) } else { p.answered(t, noise, 1) }
+                }
+                p.unwatch(t, rng.below(2) == 0, 2)
+                p.unwatch(t, true, 2)
+            }
+            let held: u64 = 0
+            for e in p.ring { held += weight(e) }
+            assert p.held == held && p.taps.len() == 1
+        }?
+    }
+}
+
+test "memory stays within its bounds" {
+    provide { Lab } {
+        with_page() { mut p, mut _net =>
+            let tap = p.watch(0)
+            let big = surang.net.pattern(200_000)
+            for _ in 0..KEEP + 20 {
+                p.asked(tap, "PUT /big HTTP/1.1\r\nHost: x\r\nContent-Length: ${big.len()}\r\nX-Pad: ${std.text.join(Vec.filled(30000, "a"), "")}\r\n\r\n", 1)
+                p.asked(tap, big, 1)
+                p.answered(tap, "HTTP/1.1 200 OK\r\nContent-Length: ${big.len()}\r\nX-Pad: ${std.text.join(Vec.filled(30000, "a"), "")}\r\n\r\n", 2)
+                p.answered(tap, big, 2)
+                assert p.held <= MAX_HELD
+            }
+            let i = place_of(p, p.newest) ?? 0
+            let part = part_of(p.ring[i].request)
+            assert part.kept == MAX_BODY && part.size == big.len() && !part.whole && part.binary && !can_replay(p.ring[i])
+            assert place_of(p, p.newest - 90) is .None && place_of(p, p.newest - 70) is .Some(_)
+            for _ in 0..600 { p.asked(p.watch(0), surang.net.pattern(0), 1) }
+            for t in 0..600u64 { p.asked(t, "GET /${std.text.join(Vec.filled(32000, "a"), "")}", 1) }
+            assert p.held <= MAX_HELD
+        }?
+    }
+}
+
+test "only this machine's own page may read or replay" {
+    provide { Lab } {
+        with_page() { mut p, mut net =>
+            let tap = p.watch(0)
+            talk(mut p, tap, b"GET /secret HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer abc\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", 1000)
+            let homes: Vec<Vec<std.sys.SocketAddr>> = [[]]
+            let cases = [
+                ("GET / HTTP/1.1\r\nHost: localhost:4040\r\n\r\n", "200"),
+                ("GET /exchanges HTTP/1.1\r\nHost: 127.0.0.1:4040\r\n\r\n", "200"),
+                ("GET /exchanges/1 HTTP/1.1\r\nHost: localhost\r\n\r\n", "200"),
+                ("GET /exchanges/2 HTTP/1.1\r\nHost: localhost\r\n\r\n", "404"),
+                ("GET /exchanges/x HTTP/1.1\r\nHost: localhost\r\n\r\n", "404"),
+                ("GET /nothing HTTP/1.1\r\nHost: localhost\r\n\r\n", "404"),
+                ("GET /exchanges HTTP/1.1\r\nHost: evil.test\r\n\r\n", "403"),
+                ("GET /exchanges HTTP/1.1\r\nHost: localhost.evil.test\r\n\r\n", "403"),
+                ("GET /exchanges HTTP/1.1\r\nHost: 127.0.0.1.evil.test:4040\r\n\r\n", "403"),
+                ("GET http://evil.test/exchanges HTTP/1.1\r\nHost: localhost\r\n\r\n", "403"),
+                ("GET /exchanges HTTP/1.1\r\n\r\n", "400"),
+                ("\x16\x03\x01 nonsense\n\n", "400"),
+                ("GET /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\n\r\n", "405"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\n\r\n", "403"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\nOrigin: null\r\n\r\n", "403"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\nOrigin: https://evil.test\r\n\r\n", "403"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\nOrigin: http://localhost:3000\r\n\r\n", "403"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: evil.test\r\nOrigin: http://evil.test\r\n\r\n", "403"),
+                ("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:4040\r\nOrigin: http://localhost:4040\r\n\r\n", "502"),
+            ]
+            for (request, status) in cases {
+                let answer = fetch(mut p, mut net, homes, request)
+                if !answer.starts_with("HTTP/1.1 $status ") { std.test.fail_msg("$request gave ${clipped(answer, 40)}") }
+                if status != "200" { assert !answer.contains("Bearer") }
+            }
+            assert p.newest == 1 && p.guests.is_empty()
+            assert fetch(mut p, mut net, homes, get("/exchanges/1")).contains("\"secret\":true")
+            assert fetch(mut p, mut net, homes, get("/")).contains("default-src 'none'")
+        }?
+    }
+}
+
+test "a replay reaches the service through its second address and is listed" {
+    provide { Lab } {
+        with_page() { mut p, mut net =>
+            let service = (try net.listen(std.sys.SocketAddr.localhost(0))).ok() ?? 0
+            let homes: Vec<Vec<std.sys.SocketAddr>> = [[std.sys.SocketAddr.localhost(1), std.sys.SocketAddr.localhost(net.port(service))]]
+            let tap = p.watch(0)
+            let asked = "POST /x HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n3\r\n\x00\x01\x02\r\n0\r\n\r\n"
+            talk(mut p, tap, asked, b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n", 1000)
+            assert fetch(mut p, mut net, homes, "POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n").contains("{\"id\":2}")
+            let s: Option<u64> = .None
+            for _ in 0..500 {
+                pump(mut p, mut net, homes, s ?? std.u64.MAX)
+                if s is .None { s = net.accept(service, false) }
+                if s is .Some(i) {
+                    net.fill(i, 10_000)
+                    if net.slots[i].rx.len() == asked.len() && net.slots[i].tx.is_empty() { net.slots[i].tx.push_str("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nyes") }
+                    let _ = net.flush(i)
+                }
+                if p.guests.is_empty() { break }
+            }
+            assert s is .Some(i) && net.slots[i].rx.view_of() == std.bytes.of_str(asked).view_of()
+            assert p.ring[2].state == .Done && p.ring[2].status == 200 && p.ring[2].replay_of == 1
+            assert detail(p, 2).contains("\"text\":\"yes\"") && part_of(p.ring[2].request).binary
+        }?
+    }
+}
+
+test "visitors and replays that stall are closed" {
+    provide { Lab } {
+        with_page() { mut p, mut net =>
+            let homes: Vec<Vec<std.sys.SocketAddr>> = [[]]
+            for _ in 0..40 { let _ = try net.dial(std.sys.SocketAddr.localhost(p.port()), false, std.sys.Clock.wall()) }
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while p.guests.len() < MAX_GUESTS && std.sys.Clock.now() < end { pump(mut p, mut net, homes, std.u64.MAX) }
+            for _ in 0..30 { pump(mut p, mut net, homes, std.u64.MAX) }
+            assert p.guests.len() == MAX_GUESTS
+            p.sweep(mut net, std.sys.Clock.now())
+            assert p.guests.len() == MAX_GUESTS
+            p.sweep(mut net, std.sys.Clock.now() + PAGE_TIME)
+            assert p.guests.is_empty()
+        }?
+    }
+}
+
+test "bodies are shown as text or as bytes" {
+    assert part_of(Side { body: std.bytes.Bytes.from_vec(b"caf\xc3"), size: 100, ..side() }).text == "caf"
+    let binary = part_of(Side { body: std.bytes.Bytes.from_vec(b"\x00\x01Hi"), size: 4, ..side() })
+    assert binary.binary && binary.text == "0000  00 01 48 69                                      ..Hi\n"
+    assert unchunk(b"zz").is_empty() && unchunk(b"ffffffffffffffffffffffffff\r\nabc").len() == 3
+    assert unchunk(b"5\r\nhel").view_of() == b"hel" && unchunk(b"").is_empty()
+}
+
+test "the page needs nothing from elsewhere and never builds HTML from data" {
+    for word in ["src=", "href=", "@import", "url(", "innerHTML", "insertAdjacentHTML", "document.write", "eval("] {
+        if PAGE.contains(word) { std.test.fail_msg("the page has $word") }
+    }
+    assert PAGE.contains("textContent") && PAGE.contains("light-dark(")
+}

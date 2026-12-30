@@ -1,0 +1,833 @@
+namespace surang.client
+
+pub struct Tunnel {
+    pub spec: surang.wire.Spec
+    pub target_host: str
+    pub target_port: u16
+}
+
+pub struct Reach {
+    pub name: str
+    pub key: str
+    pub local_port: u16
+}
+
+pub struct Options {
+    pub relay_host: str
+    pub relay_port: u16
+    pub ca: Option<str>
+    pub token: str
+    pub tunnels: Vec<Tunnel>
+    pub reaches: Vec<Reach>
+    pub inspect: Option<u16>
+}
+
+/// The local service as `HOST:PORT`.
+pub fn Tunnel.target(t: Tunnel) -> str {
+    if t.target_host.contains(":") { "[${t.target_host}]:${t.target_port}" } else { "${t.target_host}:${t.target_port}" }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+priv const PING_EVERY: u64 = 15 * SECOND
+priv const SILENCE: u64 = 45 * SECOND
+priv const JUMP: u64 = 20 * SECOND
+priv const AFTER_SLEEP: u64 = 10 * SECOND
+priv const PATIENCE: u64 = 10 * SECOND
+priv const STEADY: u64 = 30 * SECOND
+priv const FIRST_WAIT: u64 = SECOND / 2
+priv const MAX_WAIT: u64 = 15 * SECOND
+priv const CLAIM_AGAIN: u64 = 5 * SECOND
+priv const PACKET_IDLE: u64 = 60 * SECOND
+priv const AT_REST: u64 = 5 * SECOND
+priv const PARTING: u64 = SECOND * 2 / 5
+priv const SIGNAL_EVERY: u64 = SECOND / 10
+priv const CHUNK: u64 = 65536
+priv const LINK_CHUNK: u64 = 262144
+priv const LINK_FULL: u64 = 2_097_152
+priv const PACKET_LIMIT: u64 = 1_048_576
+priv const PACKETS_PER_TURN: u64 = 64
+priv const MAX_STREAMS: u64 = 4096
+priv const SPARE_FILES: u64 = 40
+priv const LAST_REACH: u32 = 0xffff_fff0
+
+pub layer Machine = {
+    std.sys.Net.Live,
+    std.sys.Poll.Live,
+    std.sys.Clock.Live,
+    std.sys.Dns.Live,
+    std.sys.Random.Live,
+    std.sys.SystemStdio,
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Apart
+    Dialing
+    Greeting
+    Proving
+    Up
+}
+
+@derive(Copy)
+priv enum Owner {
+    Nobody
+    Link
+    Stream(u64)
+    Door(u64)
+}
+
+priv struct Held {
+    address: str = ""
+    claimed: bool = false
+    granted: bool = false
+    ever: bool = false
+    claim_at: u64 = 0
+}
+
+priv struct Stream {
+    id: u32
+    tunnel: Option<u64>
+    packets: bool
+    slot: Option<u64> = .None
+    attempt: u64 = 0
+    cause: surang.wire.Cause = .Unreachable
+    since: u64
+    used_at: u64
+    connected: bool = false
+    stalled: bool = false
+    sent_end: bool = false
+    tap: Option<u64> = .None
+    flow: surang.flow.Flow
+}
+
+/// Why the client could not start.
+pub struct Unable { pub why: str }
+
+/// One link to the relay with everything that runs over it. `turn` moves it all one step.
+pub struct Client {
+    priv net: surang.net.Loop
+    priv options: Options
+    priv session: Vec<u8>
+    priv rng: std.rand.Rng
+    priv pool: surang.flow.Pool
+    priv most: u64
+    priv stage: Stage = .Apart
+    priv link: u64 = 0
+    priv addresses: Vec<std.sys.SocketAddr> = []
+    priv homes: Vec<Vec<std.sys.SocketAddr>> = []
+    priv held: Vec<Held>
+    priv challenge: Vec<u8> = []
+    priv since: u64 = 0
+    priv heard: u64 = 0
+    priv pinged: u64 = 0
+    priv retry_at: u64 = 0
+    priv retry_wait: u64 = FIRST_WAIT
+    priv welcomed: bool = false
+    priv muted: bool = false
+    priv said: str = ""
+    priv owners: Vec<Owner> = []
+    priv streams: Vec<Stream> = []
+    priv vacant: Vec<u64> = []
+    priv by_id: std.SecureMap<u32, u64>
+    priv last_open: u32 = 0
+    priv next_reach: u32 = 1
+    priv stalled: Vec<u64> = []
+    priv again: Vec<u64> = []
+    priv packet: std.bytes.Bytes
+    priv sweep_at: u64 = 0
+    priv seen: u64 = 0
+    priv seen_wall: i64 = 0
+    priv inspector: Option<surang.inspect.Inspector> = .None
+    priv outcome: Option<u8> = .None
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("surang: ${std.text.escape_term_hazards(text)}")
+}
+
+priv fn announce(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { kind, .. } => say("cannot print: ${kind.message()}") }
+}
+
+priv fn kind_name(kind: surang.wire.Kind) -> str {
+    match kind {
+        .Http => "http"
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Private => "private"
+    }
+}
+
+/// The tunnel in a few words, as its owner wrote it.
+pub fn Tunnel.label(t: Tunnel) -> str {
+    let kind = kind_name(t.spec.kind)
+    if !t.spec.name.is_empty() { "$kind ${t.spec.name}" } else if t.spec.port != 0 { "$kind port ${t.spec.port}" } else { "$kind ${t.target()}" }
+}
+
+priv fn roots(ca: Option<str>) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Unable } {
+    let .Some(path) = ca else {
+        return tls.TrustStore.system() catch { _ => fail Unable { why: "cannot read this system's certificates; give the relay's own with --ca FILE" } }
+    }
+    let pem = std.sys.Fs.read(path) catch { std.sys.IoError { kind, .. } => fail Unable { why: "cannot read $path: ${kind.message()}" } }
+    let store = tls.TrustStore.from_pem(pem) catch { _ => fail Unable { why: "$path holds no certificate" } }
+    if store.len() == 0 { fail Unable { why: "$path holds no certificate" } }
+    store
+}
+
+/// Gets ready without contacting the relay: that starts with the first `turn`.
+pub fn Client.open(move options: Options) -> Client needs { Machine, std.sys.Fs, std.sys.TlsRoots, std.os.Libc, tls.Tls } fails { Unable } {
+    let store = roots(options.ca)?
+    let name = tls.ServerName.parse(options.relay_host) catch { _ => fail Unable { why: "`${options.relay_host}` is not a host name" } }
+    let session = std.sys.Random.bytes(surang.auth.SESSION_LEN) catch { _ => fail Unable { why: "this system gives no random numbers" } }
+    let seed = std.sys.Random.bytes(8) catch { _ => fail Unable { why: "this system gives no random numbers" } }
+    let by_id: std.SecureMap<u32, u64> = std.SecureMap.new() catch { _ => fail Unable { why: "this system gives no random numbers" } }
+    let net = surang.net.Loop.open() catch { std.sys.IoError { kind, .. } => fail Unable { why: "cannot watch sockets: ${kind.message()}" } }
+    net.trust(move name, move store)
+    let files = std.os.nofile_soft_limit()
+    let held: Vec<Held> = [Held {} for _t in options.tunnels]
+    let c = Client {
+        net: move net,
+        session: move session,
+        rng: std.rand.seeded(seed.view_of().load_u64_be(0)),
+        pool: surang.flow.Pool.new(surang.flow.POOL),
+        most: std.num.clamp(files - std.num.min(files, SPARE_FILES), 16, MAX_STREAMS),
+        held: move held,
+        by_id: move by_id,
+        packet: std.bytes.Bytes.new(),
+        options: move options,
+    }
+    let ready = try c.listen()
+    if ready is .Err(e) {
+        let why = e.why.clone()
+        c.close()
+        fail Unable { why }
+    }
+    c
+}
+
+priv fn Client.listen(mut c: Client) needs { Machine, tls.Tls } fails { Unable } {
+    for i in 0..c.options.reaches.len() {
+        let port = c.options.reaches[i].local_port
+        let door = c.net.listen(std.sys.SocketAddr.localhost(port)) catch {
+            std.sys.IoError { kind, .. } => fail Unable { why: "cannot listen on port $port: ${kind.message()}" }
+        }
+        c.own(door, .Door(i))
+    }
+    if c.options.inspect is .Some(port) {
+        let names: Vec<str> = [t.label() for t in c.options.tunnels]
+        let page = surang.inspect.Inspector.open(mut c.net, port, move names) catch {
+            std.sys.IoError { kind, .. } => fail Unable { why: "cannot show requests on port $port: ${kind.message()}" }
+        }
+        say("requests are shown on http://localhost:${page.port()}")
+        c.inspector = .Some(move page)
+    }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let Client { net, .. } = move c
+    net.shutdown()
+}
+
+priv fn Client.own(mut c: Client, slot: u64, owner: Owner) {
+    for _ in c.owners.len()..slot + 1 { c.owners.push(.Nobody) }
+    c.owners[slot] = owner
+}
+
+priv fn Client.release(mut c: Client, slot: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    c.own(slot, .Nobody)
+    c.net.close(slot)
+}
+
+priv fn Client.fatal(mut c: Client, why: str) needs { std.sys.Stdio } {
+    if c.outcome is .Some(_) { return }
+    say(why)
+    c.outcome = .Some(1)
+}
+
+/// Waits for work at most `max_ns`, then does what is ready.
+pub fn Client.turn(mut c: Client, max_ns: u64) needs { Machine, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    let before = std.sys.Clock.now()
+    let due = if c.stage is .Apart { std.num.min(c.retry_at, c.sweep_at) } else { c.sweep_at }
+    let got = try c.net.wait(std.num.min(max_ns, due - std.num.min(due, before)))
+    if got is .Err(e) && !e.is_interrupted() { fail e.clone() }
+    let now = std.sys.Clock.now()
+    c.notice_sleep(now)
+    if c.stage is .Apart && now >= c.retry_at { c.reconnect(now) }
+    if now >= c.sweep_at {
+        c.sweep_at = now + SECOND
+        sweep(mut c, now)
+    }
+    while c.net.next() is .Some(slot) {
+        let owner = if slot < c.owners.len() { c.owners[slot] } else { Owner.Nobody }
+        match owner {
+            .Link => c.read_link(now)
+            .Stream(i) => c.serve(i, now)
+            .Door(i) => c.admit(slot, i, now)
+            .Nobody => if c.inspector is .Some(_) { c.show(slot, now) }
+        }
+    }
+    c.flush_link(now)
+    for slot in c.again { c.net.touch(slot) }
+    c.again.clear()
+}
+
+priv fn Client.show(mut c: Client, slot: u64, now: u64) needs { Machine, tls.Tls } {
+    let page = std.mem.replace(mut c.inspector, .None)
+    if move page is .Some(p) {
+        p.turn(mut c.net, slot, c.homes, now)
+        c.inspector = .Some(move p)
+    }
+}
+
+priv fn Client.notice_sleep(mut c: Client, now: u64) needs { std.sys.Clock } {
+    let wall = std.sys.Clock.wall().ns
+    let moved: u64 = if wall > c.seen_wall { (wall - c.seen_wall).to_u64() } else { 0 }
+    let gap = std.num.max(now - std.num.min(c.seen, now), moved)
+    let first = c.seen == 0
+    c.seen = now
+    c.seen_wall = wall
+    if first || gap < JUMP { return }
+    if c.stage is .Apart { c.retry_at = now }
+    if c.stage is .Up {
+        c.ping(now)
+        c.heard = now - std.num.min(now, SILENCE - AFTER_SLEEP)
+    }
+}
+
+priv fn Client.ping(mut c: Client, now: u64) {
+    c.pinged = now
+    surang.wire.push_ping(mut c.net.slots[c.link].tx, now)
+}
+
+priv fn addresses_of(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if host == "localhost" { return [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)] }
+    let hosts = std.sys.Dns.resolve(host) ?? []
+    std.sys.SocketAddr.from_dns(hosts, port) ?? []
+}
+
+priv fn Client.find_homes(mut c: Client) needs { std.sys.Dns, std.sys.Stdio } {
+    let homes: Vec<Vec<std.sys.SocketAddr>> = []
+    for t in c.options.tunnels {
+        let found = addresses_of(t.target_host, t.target_port)
+        if found.is_empty() && (c.homes.is_empty() || !c.homes[homes.len()].is_empty()) { say("cannot find ${t.target_host}, the service of ${t.label()}") }
+        homes.push(move found)
+    }
+    c.homes = move homes
+}
+
+priv fn Client.relay_name(c: Client) -> str { "${c.options.relay_host}:${c.options.relay_port}" }
+
+priv fn Client.reconnect(mut c: Client, now: u64) needs { Machine, tls.Tls } {
+    if c.addresses.is_empty() {
+        c.find_homes()
+        c.addresses = addresses_of(c.options.relay_host, c.options.relay_port)
+        if c.addresses.is_empty() { return c.apart("cannot find the relay ${c.options.relay_host}: check the name and your network", now) }
+    }
+    let to = c.addresses.remove(0) catch { std.NotFound {} => return }
+    match try c.net.dial(to, true, std.sys.Clock.wall()) {
+        .Ok(slot) => {
+            c.own(slot, .Link)
+            c.link = slot
+            c.stage = .Dialing
+            c.since = now
+            c.net.touch(slot)
+        }
+        .Err(_) => c.apart("cannot connect to the relay at ${c.relay_name()}", now)
+    }
+}
+
+priv fn Client.apart(mut c: Client, why: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    let was = c.stage
+    if !(was is .Apart) { c.release(c.link) }
+    c.stage = .Apart
+    c.muted = false
+    if was is .Up {
+        for i in 0..c.streams.len() { c.remove(i, false, now) }
+        for t in 0..c.held.len() {
+            c.held[t].claimed = false
+            c.held[t].granted = false
+        }
+        c.stalled.clear()
+        if now - std.num.min(c.since, now) >= STEADY { c.retry_wait = FIRST_WAIT }
+        say("lost the relay: $why; reconnecting")
+    } else {
+        if !c.addresses.is_empty() {
+            c.retry_at = now
+            return
+        }
+        if !c.welcomed && c.said != why {
+            c.said = why.clone()
+            say("$why; still trying")
+        }
+    }
+    c.retry_at = now + c.retry_wait * 3 / 4 + c.rng.below(c.retry_wait / 2)
+    c.retry_wait = std.num.min(c.retry_wait * 2, MAX_WAIT)
+}
+
+priv fn Client.read_link(mut c: Client, now: u64) needs { Machine, std.os.Libc, tls.Tls } {
+    let l = c.link
+    if c.net.slots[l].opening { return }
+    if c.stage is .Dialing {
+        if c.net.slots[l].broken {
+            if c.net.slots[l].untrusted && !c.welcomed {
+                return c.fatal("the relay at ${c.relay_name()} did not prove that it is ${c.options.relay_host}: check the name, its certificate, and --ca if it has its own authority")
+            }
+            return c.apart("cannot connect to the relay at ${c.relay_name()}", now)
+        }
+        c.stage = .Greeting
+    }
+    if c.net.backlog(l) >= LINK_FULL {
+        c.muted = true
+        return
+    }
+    let had = c.net.slots[l].rx.len()
+    c.net.fill(l, LINK_CHUNK)
+    if c.net.slots[l].rx.len() > had { c.heard = now }
+    let rx = std.mem.replace(mut c.net.slots[l].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    let fine = try {
+        while !(c.stage is .Apart) && c.outcome is .None && surang.wire.next(rx.view_of()[at..])? is .Some(head) {
+            c.take(head, rx.view_of()[at + surang.wire.HEAD..at + head.size()], now)?
+            at += head.size()
+        }
+        true
+    } catch { surang.wire.BadFrame { .. } => false }
+    if c.stage is .Apart || c.outcome is .Some(_) { return }
+    rx.consume(at)
+    c.net.slots[l].rx = move rx
+    if !fine { return c.apart("it sent something this client does not understand", now) }
+    if c.net.slots[l].ended || c.net.slots[l].broken { return c.apart(if c.stage is .Up { "it closed the connection" } else { "the relay at ${c.relay_name()} closed the connection" }, now) }
+    if c.net.has_more(l) { c.again.push(l) }
+}
+
+priv fn Client.take(mut c: Client, head: surang.wire.Head, body: [u8], now: u64) needs { Machine, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    let up = c.stage is .Up
+    if head.tag is .Data && up { return c.take_data(head.id, body, now)? }
+    if head.tag is .Packet && up { return c.take_packet(head.id, body, now)? }
+    match surang.wire.decode(head, body)? {
+        .Challenge(bytes) if c.stage is .Greeting => {
+            c.challenge = bytes.to_vec()
+            let proof = surang.auth.login_proof(c.options.token, c.challenge, c.session)
+            surang.wire.push_login(mut c.net.slots[c.link].tx, surang.wire.Login { version: surang.wire.VERSION, session: std.enc.hex_str(c.session), proof })
+            c.stage = .Proving
+        }
+        .Welcome(w) if c.stage is .Proving => {
+            if w.version != surang.wire.VERSION { return c.fatal("the relay speaks version ${w.version} of the protocol and this client ${surang.wire.VERSION}: update the older one") }
+            c.welcome(now)
+        }
+        .Refuse(r) => c.refused(r, now)
+        .Ping(stamp) => surang.wire.push_pong(mut c.net.slots[c.link].tx, stamp)
+        .Pong(_) => {}
+        .Granted(g) if up => c.granted(head.id, g)?
+        .Denied(r) if up => c.denied(head.id, r, now)?
+        .Open(o) if up => c.accept(head.id, o, now)?
+        .End if up => {
+            let .Some(i) = c.stream(head.id)? else { return }
+            if c.streams[i].packets { fail surang.wire.BadFrame {} }
+            c.streams[i].flow.peer_ended()
+            if c.streams[i].slot is .Some(s) {
+                if c.net.slots[s].finishing { fail surang.wire.BadFrame {} }
+                c.net.slots[s].finishing = true
+                c.net.touch(s)
+            }
+        }
+        .Reset(cause) if up => {
+            let .Some(i) = c.stream(head.id)? else { return }
+            if cause is .Denied && c.streams[i].tunnel is .None { c.reach_denied() }
+            c.remove(i, false, now)
+        }
+        .Credit(bytes) if up => {
+            let .Some(i) = c.stream(head.id)? else { return }
+            if c.streams[i].packets { fail surang.wire.BadFrame {} }
+            c.streams[i].flow.credited(bytes)?
+            if c.streams[i].slot is .Some(s) { c.net.touch(s) }
+        }
+        _ => fail surang.wire.BadFrame {}
+    }
+}
+
+priv fn Client.reach_denied(mut c: Client) needs { std.sys.Stdio } {
+    let why = "the relay refused the private tunnel: check its name and that both sides use the same key file"
+    if c.said != why {
+        c.said = why.clone()
+        say(why)
+    }
+}
+
+priv fn Client.welcome(mut c: Client, now: u64) needs { std.sys.Stdio } {
+    c.stage = .Up
+    c.since = now
+    c.pinged = now
+    c.last_open = 0
+    c.next_reach = 1
+    c.addresses.clear()
+    c.said = ""
+    if c.welcomed { say("connected to the relay again") }
+    for t in 0..c.options.tunnels.len() { c.claim(t) }
+    if !c.welcomed {
+        for r in c.options.reaches { announce("localhost:${r.local_port} -> ${r.name}") }
+    }
+    c.welcomed = true
+}
+
+priv fn Client.claim(mut c: Client, t: u64) {
+    c.held[t].claimed = true
+    c.held[t].claim_at = 0
+    surang.wire.push_claim(mut c.net.slots[c.link].tx, (t + 1).to_u32(), c.options.tunnels[t].spec)
+}
+
+priv fn Client.refused(mut c: Client, r: surang.wire.Refusal, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    if r.reason == "token" || r.reason == "version" {
+        let hint = if r.reason == "version" { "update the older side" } else { "check that this client and the relay use the same token" }
+        return c.fatal("the relay refused the login: ${r.message}; $hint")
+    }
+    c.apart("the relay said: ${r.message}", now)
+}
+
+priv fn Client.tunnel_of(c: Client, id: u32) -> u64 fails { surang.wire.BadFrame } {
+    if id == 0 || id.to_u64() > c.held.len() { fail surang.wire.BadFrame {} }
+    id.to_u64() - 1
+}
+
+priv fn Client.granted(mut c: Client, id: u32, g: surang.wire.Grant) needs { std.sys.Stdio } fails { surang.wire.BadFrame } {
+    let t = c.tunnel_of(id)?
+    if !c.held[t].claimed || c.held[t].granted { fail surang.wire.BadFrame {} }
+    c.held[t].granted = true
+    c.held[t].ever = true
+    if c.held[t].address == g.address { return }
+    c.held[t].address = g.address.clone()
+    announce("${g.address} -> ${c.options.tunnels[t].target()}")
+    let page = std.mem.replace(mut c.inspector, .None)
+    if move page is .Some(p) {
+        p.name(t, g.address.clone())
+        c.inspector = .Some(move p)
+    }
+}
+
+priv fn Client.denied(mut c: Client, id: u32, r: surang.wire.Refusal, now: u64) needs { std.sys.Stdio } fails { surang.wire.BadFrame } {
+    let t = c.tunnel_of(id)?
+    if !c.held[t].claimed { fail surang.wire.BadFrame {} }
+    if !c.held[t].ever { return c.fatal("the relay refused ${c.options.tunnels[t].label()}: ${r.message}") }
+    c.held[t].claimed = false
+    c.held[t].granted = false
+    c.held[t].claim_at = now + CLAIM_AGAIN
+    let why = "the relay does not give back ${c.held[t].address}: ${r.message}"
+    if c.said != why {
+        c.said = why.clone()
+        say("$why; still trying")
+    }
+}
+
+priv fn Client.stream(c: Client, id: u32) -> Option<u64> fails { surang.wire.BadFrame } {
+    if c.by_id.get_cloned(id) is .Some(i) { return .Some(i) }
+    let known = if id % 2 == 0 { id <= c.last_open } else { id < c.next_reach }
+    if !known { fail surang.wire.BadFrame {} }
+    .None
+}
+
+priv fn Client.add(mut c: Client, id: u32, tunnel: Option<u64>, packets: bool, now: u64) -> u64 {
+    let s = Stream { id, tunnel, packets, since: now, used_at: now, flow: surang.flow.Flow.new(id) }
+    let i = if (try c.vacant.pop()).ok() is .Some(free) { free } else { c.streams.len() }
+    if i < c.streams.len() { c.streams[i] = move s } else { c.streams.push(move s) }
+    c.by_id.insert(id, i)
+    i
+}
+
+priv fn Client.is_full(c: Client) -> bool { c.by_id.len() >= c.most }
+
+priv fn Client.accept(mut c: Client, id: u32, o: surang.wire.Opening, now: u64) needs { Machine, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    let t = c.tunnel_of(o.tunnel)?
+    if id <= c.last_open || !c.held[t].ever { fail surang.wire.BadFrame {} }
+    c.last_open = id
+    if c.is_full() || !c.held[t].granted {
+        surang.wire.push_reset(mut c.net.slots[c.link].tx, id, .Refused)
+        return
+    }
+    let kind = c.options.tunnels[t].spec.kind
+    let i = c.add(id, .Some(t), kind is .Udp, now)
+    if kind is .Http && c.inspector is .Some(_) {
+        let page = std.mem.replace(mut c.inspector, .None)
+        if move page is .Some(p) {
+            c.streams[i].tap = .Some(p.watch(t))
+            c.inspector = .Some(move p)
+        }
+    }
+    c.connect(i, now)
+}
+
+priv fn Client.connect(mut c: Client, i: u64, now: u64) needs { Machine, std.os.Libc, tls.Tls } {
+    let .Some(t) = c.streams[i].tunnel else { return }
+    while c.streams[i].attempt < c.homes[t].len() {
+        let to = c.homes[t][c.streams[i].attempt]
+        c.streams[i].attempt += 1
+        let got = if c.streams[i].packets { try c.net.dial_packets(to) } else { try c.net.dial(to, false, std.sys.Clock.wall()) }
+        match got {
+            .Ok(s) => {
+                if c.streams[i].slot is .Some(old) {
+                    c.net.slots[s].tx = std.mem.replace(mut c.net.slots[old].tx, std.bytes.Bytes.new())
+                    c.net.slots[s].finishing = c.net.slots[old].finishing
+                    c.release(old)
+                }
+                c.own(s, .Stream(i))
+                c.streams[i].slot = .Some(s)
+                c.net.touch(s)
+                return
+            }
+            .Err(e) => if e.kind is .Other(code) && code == std.os.ECONNREFUSED { c.streams[i].cause = .Refused }
+        }
+    }
+    c.give_up(i, c.streams[i].cause, now)
+}
+
+priv fn Client.give_up(mut c: Client, i: u64, cause: surang.wire.Cause, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    surang.wire.push_reset(mut c.net.slots[c.link].tx, c.streams[i].id, cause)
+    c.remove(i, false, now)
+}
+
+priv fn Client.remove(mut c: Client, i: u64, clean: bool, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let id = c.streams[i].id
+    if id == 0 { return }
+    if c.streams[i].tap is .Some(t) {
+        let page = std.mem.replace(mut c.inspector, .None)
+        if move page is .Some(p) {
+            p.unwatch(t, clean, now)
+            c.inspector = .Some(move p)
+        }
+    }
+    if c.streams[i].slot is .Some(s) { c.release(s) }
+    c.streams[i].flow.release(mut c.pool)
+    let _ = c.by_id.remove(id)
+    c.streams[i].id = 0
+    c.streams[i].slot = .None
+    c.streams[i].tap = .None
+    c.streams[i].stalled = false
+    c.vacant.push(i)
+}
+
+priv fn Client.take_data(mut c: Client, id: u32, body: [u8], now: u64) needs { std.sys.Clock } fails { surang.wire.BadFrame } {
+    let .Some(i) = c.stream(id)? else { return }
+    if c.streams[i].packets { fail surang.wire.BadFrame {} }
+    c.streams[i].flow.received(body.len())?
+    c.streams[i].used_at = now
+    let .Some(s) = c.streams[i].slot else { return }
+    c.net.slots[s].tx.push_bytes(body)
+    c.net.touch(s)
+    if c.streams[i].tap is .Some(t) {
+        let page = std.mem.replace(mut c.inspector, .None)
+        if move page is .Some(p) {
+            p.asked(t, body, now)
+            c.inspector = .Some(move p)
+        }
+    }
+}
+
+priv fn Client.take_packet(mut c: Client, id: u32, body: [u8], now: u64) needs { std.sys.Net, std.os.Libc } fails { surang.wire.BadFrame } {
+    let .Some(i) = c.stream(id)? else { return }
+    if !c.streams[i].packets { fail surang.wire.BadFrame {} }
+    c.streams[i].used_at = now
+    if c.streams[i].slot is .Some(s) { let _ = c.net.send(s, .None, body) }
+}
+
+priv fn Client.serve(mut c: Client, i: u64, now: u64) needs { Machine, std.os.Libc, tls.Tls } {
+    let .Some(s) = c.streams[i].slot else { return }
+    if c.streams[i].packets { return c.serve_packets(i, s, now) }
+    if c.net.slots[s].opening { return }
+    if !c.streams[i].connected {
+        if c.net.slots[s].broken {
+            c.streams[i].cause = .Refused
+            return c.connect(i, now)
+        }
+        c.streams[i].connected = true
+    }
+    if !c.streams[i].sent_end { c.send_up(i, s, now) }
+    let gone = c.net.flush(s)
+    if gone > 0 {
+        c.streams[i].used_at = now
+        c.streams[i].flow.drained(gone, now, mut c.pool, mut c.net.slots[c.link].tx)
+    }
+    if c.net.slots[s].broken && (c.streams[i].sent_end || c.net.slots[s].rx.is_empty()) { return c.give_up(i, .Cancelled, now) }
+    if c.streams[i].sent_end && c.net.slots[s].shut { c.remove(i, true, now) }
+}
+
+priv fn Client.send_up(mut c: Client, i: u64, s: u64, now: u64) needs { std.sys.Net, tls.Tls } {
+    c.net.fill(s, CHUNK)
+    let l = c.link
+    let size = c.net.slots[s].rx.len()
+    if size > 0 {
+        let queued = c.net.backlog(l)
+        let rx = std.mem.replace(mut c.net.slots[s].rx, std.bytes.Bytes.new())
+        let sent = c.streams[i].flow.send(rx, queued, mut c.net.slots[l].tx)
+        if c.streams[i].tap is .Some(t) {
+            let page = std.mem.replace(mut c.inspector, .None)
+            if move page is .Some(p) {
+                p.answered(t, rx.view_of()[..sent], now)
+                c.inspector = .Some(move p)
+            }
+        }
+        rx.consume(sent)
+        c.net.slots[s].rx = move rx
+        if sent > 0 { c.streams[i].used_at = now }
+        if sent < size {
+            if c.net.backlog(l) >= surang.flow.LINK_LIMIT && !c.streams[i].stalled {
+                c.streams[i].stalled = true
+                c.stalled.push(i)
+            }
+            return
+        }
+    }
+    if c.net.slots[s].ended {
+        surang.wire.push_end(mut c.net.slots[l].tx, c.streams[i].id)
+        c.streams[i].sent_end = true
+    } else if c.net.has_more(s) {
+        c.again.push(s)
+    }
+}
+
+priv fn Client.serve_packets(mut c: Client, i: u64, s: u64, now: u64) needs { std.sys.Net } {
+    for _ in 0..PACKETS_PER_TURN {
+        c.packet.clear()
+        if c.net.receive(s, mut c.packet) is .None { break }
+        c.streams[i].used_at = now
+        if c.net.backlog(c.link) < PACKET_LIMIT { let _ = surang.wire.push_packet(mut c.net.slots[c.link].tx, c.streams[i].id, c.packet) }
+    }
+    if c.net.has_more(s) { c.again.push(s) }
+}
+
+priv fn Client.admit(mut c: Client, door: u64, r: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    while c.net.accept(door, false) is .Some(s) {
+        if !(c.stage is .Up) || c.is_full() {
+            c.net.close(s)
+            continue
+        }
+        if c.next_reach >= LAST_REACH {
+            c.net.close(s)
+            return c.apart("the link is used up", now)
+        }
+        let id = c.next_reach
+        c.next_reach += 2
+        let i = c.add(id, .None, false, now)
+        c.streams[i].slot = .Some(s)
+        c.streams[i].connected = true
+        c.own(s, .Stream(i))
+        let proof = surang.auth.reach_proof(c.options.reaches[r].key, c.challenge, c.options.reaches[r].name)
+        surang.wire.push_reach(mut c.net.slots[c.link].tx, id, surang.wire.Reaching { name: c.options.reaches[r].name.clone(), proof })
+        c.net.touch(s)
+    }
+}
+
+priv fn Client.flush_link(mut c: Client, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    if c.stage is .Apart | .Dialing { return }
+    let l = c.link
+    let _ = c.net.flush(l)
+    if c.net.slots[l].broken { return c.apart("the connection broke", now) }
+    let left = c.net.backlog(l)
+    if c.muted && left < LINK_FULL {
+        c.muted = false
+        c.again.push(l)
+    }
+    if c.stalled.len() > 0 && left <= surang.flow.LINK_LIMIT / 2 {
+        for i in c.stalled {
+            if !c.streams[i].stalled { continue }
+            c.streams[i].stalled = false
+            if c.streams[i].slot is .Some(s) { c.net.touch(s) }
+        }
+        c.stalled.clear()
+    }
+}
+
+priv fn sweep(mut c: Client, now: u64) needs { Machine, tls.Tls } {
+    if c.stage is .Dialing | .Greeting | .Proving && now >= c.since + PATIENCE {
+        c.apart("the relay at ${c.relay_name()} does not answer", now)
+    }
+    if c.stage is .Up {
+        if now >= c.heard + SILENCE { return c.apart("it went silent", now) }
+        if now >= c.pinged + PING_EVERY { c.ping(now) }
+        for t in 0..c.held.len() {
+            if c.held[t].claim_at != 0 && now >= c.held[t].claim_at { c.claim(t) }
+        }
+        for i in 0..c.streams.len() { c.sweep_stream(i, now) }
+    }
+    let page = std.mem.replace(mut c.inspector, .None)
+    if move page is .Some(p) {
+        p.sweep(mut c.net, now)
+        c.inspector = .Some(move p)
+    }
+}
+
+priv fn Client.sweep_stream(mut c: Client, i: u64, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if c.streams[i].id == 0 { return }
+    let .Some(s) = c.streams[i].slot else { return }
+    if c.streams[i].packets {
+        if now >= c.streams[i].used_at + PACKET_IDLE { c.give_up(i, .Cancelled, now) }
+    } else if !c.streams[i].connected {
+        if now >= c.streams[i].since + PATIENCE { c.give_up(i, .Unreachable, now) }
+    } else if now >= c.streams[i].used_at + AT_REST {
+        c.net.rest(s)
+    }
+}
+
+priv fn part(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if !(c.stage is .Up) { return }
+    let l = c.link
+    for t in 0..c.held.len() {
+        if c.held[t].claimed { surang.wire.push_release(mut c.net.slots[l].tx, (t + 1).to_u32()) }
+    }
+    c.net.slots[l].finishing = true
+    let end = std.sys.Clock.now() + PARTING
+    while !c.net.slots[l].broken && !c.net.slots[l].ended {
+        let _ = c.net.flush(l)
+        c.net.fill(l, LINK_CHUNK)
+        c.net.slots[l].rx.clear()
+        let now = std.sys.Clock.now()
+        if now >= end { return }
+        while c.net.next() is .Some(_) {}
+        c.net.wait(end - now) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+/// Runs until a signal (0) or something that trying again cannot fix (1). Settings with a flaw answer 2.
+pub fn run(options: Options) -> u8 needs { Machine, std.sys.Fs, std.sys.TlsRoots, std.sys.Signals, std.os.Libc, tls.Tls } {
+    for t in options.tunnels {
+        if t.spec.flaw() is .Some(why) {
+            say("${t.label()}: $why")
+            return 2
+        }
+    }
+    let watcher = std.sys.Signals.open([.Int, .Term]) catch {
+        std.sys.IoError { kind, .. } => {
+            say("cannot listen for signals: ${kind.message()}")
+            return 1
+        }
+    }
+    let code = match move try Client.open(options.clone()) {
+        .Ok(c) => serve_until(move c, watcher)
+        .Err(e) => {
+            say(e.why)
+            1
+        }
+    }
+    std.sys.Signals.close(move watcher) catch { std.sys.IoError { kind, .. } => say("cannot stop listening for signals: ${kind.message()}") }
+    code
+}
+
+priv fn serve_until(move c: Client, watcher: std.sys.SignalWatcher) -> u8 needs { Machine, std.sys.Signals, std.os.Libc, tls.Tls } {
+    let look_at: u64 = 0
+    let code: u8 = loop {
+        let turned = try c.turn(SIGNAL_EVERY * 2)
+        if turned is .Err(e) {
+            say("cannot wait for sockets: ${e.kind.message()}")
+            break 1
+        }
+        if c.outcome is .Some(code) { break code }
+        let now = std.sys.Clock.now()
+        if now < look_at { continue }
+        look_at = now + SIGNAL_EVERY
+        let signal = std.sys.Signals.try_recv(watcher) ?? .None
+        if signal is .Some(_) {
+            part(mut c)
+            break 0
+        }
+    }
+    c.close()
+    code
+}

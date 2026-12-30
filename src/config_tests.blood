@@ -1,0 +1,172 @@
+namespace surang.config
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+const WHOLE: str = """
+    relay = "tunnel.example.com"
+    token_file = "~/.config/surang/token"
+    ca = "ca.pem"
+
+    [tunnel.demo]
+    http = 3000
+    login = "kim:open:sesame"
+    host = "rewrite"
+
+    [tunnel.ssh]
+    tcp = "10.0.0.5:22"
+    port = 20001
+    shared = true
+
+    [tunnel.game]
+    udp = 9000
+    port = 20002
+    allow = [
+        "203.0.113.0/24",
+        "2001:db8::/32",
+    ]
+    limit = "5MB"
+
+    [tunnel.vault]
+    private = "[::1]:5432"
+    key_file = "vault.key"
+    """
+
+layer Home = { std.sys.MemFs, std.sys.Env.Test }
+
+fn furnish() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("HOME", "/home/kim")
+    for dir in ["/work", "/home/kim/.config/surang"] { std.sys.Fs.make_dir_all(dir)? }
+    std.sys.write_text("/work/vault.key", "$TOKEN\n")?
+    std.sys.write_text("/work/ca.pem", "x")?
+}
+
+test "a whole file is read" {
+    provide { Home } {
+        furnish()?
+        let f = parse(WHOLE, "/work")?
+        assert f.relay == "tunnel.example.com" && f.token_file == "/home/kim/.config/surang/token" && f.ca == "/work/ca.pem"
+        assert std.text.join([t.target() for t in f.tunnels], " ") == "localhost:3000 10.0.0.5:22 localhost:9000 [::1]:5432"
+        assert f.tunnels[0].spec == surang.wire.Spec { kind: .Http, name: "demo", login: "kim:open:sesame", host: "localhost:3000" }
+        assert f.tunnels[1].spec == surang.wire.Spec { kind: .Tcp, port: 20001, shared: true }
+        assert f.tunnels[2].spec == surang.wire.Spec { kind: .Udp, port: 20002, allow: ["203.0.113.0/24", "2001:db8::/32"], limit: 5_000_000 }
+        assert f.tunnels[3].spec == surang.wire.Spec { kind: .Private, name: "vault", key: TOKEN }
+    }
+}
+
+test "other ways to write the same tables" {
+    provide { Home } {
+        for text in ["tunnel.demo.http = 80\ntunnel.demo.shared = true", "[tunnel]\ndemo = { http = 80, shared = true }", "[tunnel.demo]\nshared = true\nhttp = \"localhost:80\""] {
+            let f = parse(text, "")?
+            assert f.tunnels.len() == 1 && f.tunnels[0].spec.name == "demo" && f.tunnels[0].spec.shared && f.tunnels[0].target_port == 80
+        }
+        assert parse("", "")?.tunnels.is_empty()
+    }
+}
+
+test "every mistake names its line" {
+    provide { Home } {
+        furnish()?
+        let cases: Vec<(str, u64, str)> = [
+            ("relay = \"a\"\ncolour = \"red\"", 2, "colour"),
+            ("[tunnel.a]\nhttp = 80\n\ncolour = \"red\"", 4, "colour"),
+            ("[tunnel.a]\nhttp = 80\nport = 7", 3, "port"),
+            ("[tunnel.a]\ntcp = 80\nport = 99999", 3, "65535"),
+            ("[tunnel.a]\ntcp = 80\nport = -1", 3, "-1"),
+            ("[tunnel.a]\ntcp = 80\nport = \"20001\"", 3, "port number"),
+            ("[tunnel.a]\nhttp = 0", 2, "0"),
+            ("[tunnel.a]\nhttp = true", 2, "http"),
+            ("[tunnel.a]\nhttp = \"a b:80\"", 2, "a b"),
+            ("[tunnel.a]\nhttp = 80\nallow = \"1.2.3.4\"", 3, "list"),
+            ("[tunnel.a]\nhttp = 80\nallow = [\"203.0.113.0/99\"]", 3, "203.0.113.0/99"),
+            ("[tunnel.a]\nhttp = 80\nallow = [7]", 3, "quotes"),
+            ("[tunnel.a]\nhttp = 80\nlimit = \"fast\"", 3, "fast"),
+            ("[tunnel.a]\nhttp = 80\nlogin = \"kim\"", 3, "USER:PASSWORD"),
+            ("[tunnel.a]\nhttp = 80\nshared = \"yes\"", 3, "true or false"),
+            ("[tunnel.a]\nhttp = 80\ntcp = 81", 3, "only one"),
+            ("\n[tunnel.a]\nshared = true", 2, "needs one of"),
+            ("\n\n[tunnel.a]", 3, "needs one of"),
+            ("[tunnel.Not_OK]\nhttp = 80", 1, "lowercase"),
+            ("[tunnel.a]\nprivate = 80", 1, "key"),
+            ("[tunnel.a]\nprivate = 80\nkey_file = \"/none\"", 3, "/none"),
+            ("[server]\nport = 1", 1, "server"),
+            ("[[tunnel.a]]\nhttp = 1", 1, "tunnel"),
+            ("[tunnel.a.b]\nhttp = 1", 1, "tunnel.a.b"),
+            ("tunnel = 5", 1, "tunnel"),
+            ("[tunnel]\na = 5", 2, "tunnel.a"),
+            ("relay = 5", 1, "relay"),
+            ("relay = \"a\"\nrelay = \"b\"", 2, "TOML"),
+            ("relay = \"a\"\n[tunnel.a]\nhttp = \"80", 3, "TOML"),
+        ]
+        for (text, line, word) in cases {
+            let got = try parse(text, "/work")
+            let .Err(e) = got else {
+                std.test.fail_msg("accepted: $text")
+                continue
+            }
+            std.test.assert_eq("line of $text (${e.why})", e.line, line)
+            if !e.why.contains(word) { std.test.fail_msg("`${e.why}` does not mention $word") }
+        }
+    }
+}
+
+test "addresses of services and relays" {
+    assert parse_target("3000")? == Address { host: "localhost", port: 3000 }
+    assert parse_target("db.internal:5432")? == Address { host: "db.internal", port: 5432 }
+    assert parse_target("[::1]:80")? == Address { host: "::1", port: 80 }
+    assert parse_relay("example.com")? == Address { host: "example.com", port: 7000 }
+    assert parse_relay("[2001:db8::1]")? == Address { host: "2001:db8::1", port: 7000 }
+    assert parse_relay("example.com:443")? == Address { host: "example.com", port: 443 }
+    for bad in ["", ":", ":80", "a:", "a:0", "a:65536", "a:80:90", "::1", "[::1", "[::1]80", "[]:80", "http://a:80", "a/b:80", "0", "+5", "a b"] {
+        assert (try parse_target(bad)).is_err()
+    }
+    for bad in ["", ":7000", "https://example.com", "a b", "example.com:x"] { assert (try parse_relay(bad)).is_err() }
+}
+
+test "flags win over the environment, which wins over the file" {
+    provide { Home } {
+        furnish()?
+        std.sys.write_text("/flag", "f$TOKEN")?
+        std.sys.write_text("/file", "  g$TOKEN\n")?
+        let file = File { relay: "file", token_file: "/file", ca: "/file" }
+        let o = resolve(File {}, file.clone())?
+        assert o.relay_host == "file" && o.token == "g$TOKEN" && o.ca == .Some("/file")
+        std.sys.Env.Test.set("SURANG_RELAY", "env:1")
+        std.sys.Env.Test.set("SURANG_TOKEN", "e$TOKEN")
+        std.sys.Env.Test.set("SURANG_CA", "/work/ca.pem")
+        let o2 = resolve(File {}, file.clone())?
+        assert o2.relay_host == "env" && o2.relay_port == 1 && o2.token == "e$TOKEN" && o2.ca == .Some("/work/ca.pem")
+        let o3 = resolve(File { relay: "flag", token_file: "/flag", ca: "/flag" }, move file)?
+        assert o3.relay_host == "flag" && o3.token == "f$TOKEN" && o3.ca == .Some("/flag")
+        std.sys.Env.Test.set("SURANG_TOKEN", "short")
+        assert (try resolve(File {}, File {})).is_err()
+        std.sys.Env.Test.unset("SURANG_TOKEN")
+        assert (try resolve(File {}, File {})).is_err()
+    }
+}
+
+test "the file here wins over the one in the home directory" {
+    provide { Home } {
+        furnish()?
+        assert find() is .None
+        std.sys.write_text("/home/kim/.config/surang/surang.toml", "")?
+        assert find() == .Some("/home/kim/.config/surang/surang.toml")
+        std.sys.write_text("surang.toml", "")?
+        assert find() == .Some("surang.toml")
+    }
+}
+
+test "a secret that others can read is refused" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("surang")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "token")
+        std.sys.write_text(path, "$TOKEN\n")?
+        for (mode, fine) in [("600", true), ("400", true), ("640", false), ("604", false), ("644", false)] {
+            let _ = std.sys.Process.run(std.sys.Command { args: [mode.clone(), path.clone()], ..std.sys.command("/bin/chmod") })?
+            let got = try read_secret(path)
+            assert got.is_ok() == fine
+            if got is .Err(e) { assert e.why.contains("chmod 600") && !e.why.contains(TOKEN) }
+        }
+        assert (try read_secret(dir.path())).is_err()
+    }
+}

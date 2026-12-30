@@ -1,0 +1,731 @@
+namespace surang.client
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+const STEP: u64 = 1_000_000
+
+layer Lab = { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live }
+
+struct Frame {
+    tag: surang.wire.Tag
+    id: u32
+    body: Vec<u8>
+}
+
+/// A relay for one client at a time, and the local services next to it.
+struct Fake {
+    net: surang.net.Loop
+    door: u64
+    link: Option<u64> = .None
+    links: u64 = 0
+    frames: Vec<Frame> = []
+    sessions: Vec<str> = []
+    challenge: [u8; 32] = [7; 32]
+    greets: bool = true
+    answers: bool = true
+    reads: bool = true
+    accepts: bool = true
+    deny: str = ""
+    full: bool = false
+    version: u32 = 1
+}
+
+fn Fake.out(mut f: Fake, write: (mut std.bytes.Bytes) -> ()) {
+    if f.link is .Some(l) { write(mut f.net.slots[l].tx) }
+}
+
+fn Fake.drop_link(mut f: Fake) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if f.link is .Some(l) { f.net.close(l) }
+    f.link = .None
+}
+
+fn Fake.turn(mut f: Fake) needs { std.test.Asserts, std.sys.Net, std.sys.Poll, tls.Tls } {
+    let _ = try f.net.wait(STEP)
+    while f.net.next() is .Some(_) {}
+    for i in 0..f.net.slots.len() { let _ = f.net.flush(i) }
+    if f.link is .None && f.accepts {
+        f.link = f.net.accept(f.door, true)
+        if f.link is .Some(l) {
+            f.links += 1
+            f.frames.clear()
+            if f.greets { surang.wire.push_challenge(mut f.net.slots[l].tx, f.challenge) }
+        }
+    }
+    let .Some(l) = f.link else { return }
+    if f.reads { f.net.fill(l, 1_048_576) }
+    let rx = std.mem.replace(mut f.net.slots[l].rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while ((try surang.wire.next(rx.view_of()[at..])).ok() ?? .None) is .Some(head) {
+        let body = rx.view_of()[at + surang.wire.HEAD..at + head.size()]
+        f.answer(l, head, body)
+        f.frames.push(Frame { tag: head.tag, id: head.id, body: body.to_vec() })
+        at += head.size()
+    }
+    rx.consume(at)
+    f.net.slots[l].rx = move rx
+    let _ = f.net.flush(l)
+    if f.net.slots[l].broken || f.net.slots[l].ended { f.drop_link() }
+}
+
+fn Fake.answer(mut f: Fake, l: u64, head: surang.wire.Head, body: [u8]) needs { std.test.Asserts } {
+    if !f.answers || head.tag is .Data | .Packet { return }
+    let control = surang.wire.decode(head, body) catch { surang.wire.BadFrame { .. } => return std.test.fail_msg("the client sent a bad frame") }
+    match control {
+        .Login(login) => {
+            f.sessions.push(login.session.clone())
+            if f.full {
+                surang.wire.push_refuse(mut f.net.slots[l].tx, surang.wire.Refusal { reason: "full", message: "the relay has too many clients" })
+                f.net.slots[l].finishing = true
+            } else if surang.auth.login_ok(TOKEN, f.challenge, login.session, login.proof) {
+                surang.wire.push_welcome(mut f.net.slots[l].tx, surang.wire.Welcome { version: f.version, domain: "relay.test" })
+            } else {
+                surang.wire.push_refuse(mut f.net.slots[l].tx, surang.wire.Refusal { reason: "token", message: "wrong token" })
+                f.net.slots[l].finishing = true
+            }
+        }
+        .Claim(spec) => {
+            if f.deny.is_empty() {
+                surang.wire.push_granted(mut f.net.slots[l].tx, head.id, surang.wire.Grant { address: "https://${spec.name}.relay.test" })
+            } else {
+                surang.wire.push_denied(mut f.net.slots[l].tx, head.id, surang.wire.Refusal { reason: "taken", message: f.deny.clone() })
+            }
+        }
+        .Ping(stamp) => surang.wire.push_pong(mut f.net.slots[l].tx, stamp)
+        _ => {}
+    }
+}
+
+fn Fake.count(f: Fake, tag: surang.wire.Tag, id: u32) -> u64 {
+    let n: u64 = 0
+    for x in f.frames { if x.tag == tag && x.id == id { n += 1 } }
+    n
+}
+
+fn Fake.data(f: Fake, id: u32) -> std.bytes.Bytes {
+    let all = std.bytes.Bytes.new()
+    for x in f.frames { if x.tag is .Data && x.id == id { all.push_bytes(x.body) } }
+    all
+}
+
+fn Fake.reset_code(f: Fake, id: u32) -> Option<u8> {
+    for x in f.frames { if x.tag is .Reset && x.id == id { return .Some(x.body[0]) } }
+    .None
+}
+
+fn Fake.open_stream(mut f: Fake, id: u32, tunnel: u32) {
+    f.out { mut o => surang.wire.push_open(mut o, id, surang.wire.Opening { tunnel, peer: "192.0.2.7" }) }
+}
+
+fn Fake.say(mut f: Fake, id: u32, text: str) { f.out { mut o => surang.wire.push_data(mut o, id, text) } }
+
+fn spec(kind: surang.wire.Kind, name: str) -> surang.wire.Spec {
+    surang.wire.Spec { kind, name: name.clone(), key: if kind is .Private { TOKEN } else { "" } }
+}
+
+fn to_port(kind: surang.wire.Kind, name: str, port: u16) -> Tunnel { Tunnel { spec: spec(kind, name), target_host: "localhost", target_port: port } }
+
+struct Setup {
+    tunnels: Vec<Tunnel> = []
+    reaches: Vec<Reach> = []
+    token: str = TOKEN
+    host: str = "relay.test"
+    root: str = surang.net.TEST_ROOT
+    inspect: Option<u16> = .None
+}
+
+/// Runs `body` with a relay, a service door on the same loop, and a client that has not dialed yet.
+fn with_world(move tweak: Setup, kind: surang.wire.Kind, body: (mut Client, mut Fake, u64) -> ()) needs { std.test.Asserts, Machine, std.sys.Fs, std.sys.Env, std.sys.TlsRoots, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("surang")?
+    let ca = std.path.join(dir.path(), "ca.pem")
+    let written = try std.sys.write_text(ca, tweak.root)
+    let net = surang.net.Loop.open() catch { e => { std.r#test.TempDir.close_quiet(move dir); fail e } }
+    let ready = try {
+        surang.net.identify(mut net)?
+        let door = net.listen(std.sys.SocketAddr.localhost(0))?
+        let service = if kind is .Udp { net.bind_packets(std.sys.SocketAddr.localhost(0))? } else { net.listen(std.sys.SocketAddr.localhost(0))? }
+        (door, service)
+    }
+    let f = Fake { net: move net, door: 0 }
+    if ready is .Ok((door, service)) && written.is_ok() {
+        f.door = door
+        let tunnels = move tweak.tunnels
+        if tunnels.is_empty() && tweak.reaches.is_empty() { tunnels.push(to_port(kind, "demo", f.net.port(service))) }
+        let options = Options { relay_host: tweak.host.clone(), relay_port: f.net.port(door), ca: .Some(ca), token: tweak.token.clone(), tunnels: move tunnels, reaches: tweak.reaches.clone(), inspect: tweak.inspect }
+        match move try Client.open(move options) {
+            .Ok(client) => {
+                let c = move client
+                body(mut c, mut f, service)
+                c.close()
+            }
+            .Err(e) => std.test.fail_msg(e.why)
+        }
+    }
+    let Fake { net: rest, .. } = move f
+    rest.shutdown()
+    std.r#test.TempDir.close_quiet(move dir)
+    let _ = ready?
+}
+
+/// Steps both ends until `done`, for at most three seconds.
+fn until(what: str, mut c: Client, mut f: Fake, done: (mut Client, mut Fake) -> bool) -> bool needs { std.test.Asserts, Machine, std.os.Libc, tls.Tls } {
+    let end = std.sys.Clock.now() + 3 * SECOND
+    while std.sys.Clock.now() < end {
+        let turned = try c.turn(STEP)
+        if turned.is_err() { break }
+        f.turn()
+        if done(mut c, mut f) { return true }
+    }
+    std.test.fail_msg("not in time: $what")
+    false
+}
+
+fn steps(n: u64, mut c: Client, mut f: Fake) needs { std.test.Asserts, Machine, std.os.Libc, tls.Tls } {
+    for _ in 0..n {
+        let _ = try c.turn(STEP)
+        f.turn()
+    }
+}
+
+fn start(mut c: Client, mut f: Fake) -> bool needs { std.test.Asserts, Machine, std.os.Libc, tls.Tls } {
+    until("the tunnels are granted", mut c, mut f) { mut c, mut _f => c.stage is .Up && !c.held.view_of().any({ h => !h.granted }) }
+}
+
+/// Waits for the client to dial the service and answers that connection.
+fn visitor(mut c: Client, mut f: Fake, service: u64) -> u64 needs { std.test.Asserts, Machine, std.os.Libc, tls.Tls } {
+    let got: Option<u64> = .None
+    let _ = until("the client dials the service", mut c, mut f) { mut _c, mut f =>
+        got = f.net.accept(service, false)
+        got is .Some(_)
+    }
+    got ?? 0
+}
+
+fn heard_by(mut f: Fake, s: u64) -> std.bytes.Bytes needs { std.sys.Net, tls.Tls } {
+    f.net.fill(s, 1_048_576)
+    f.net.slots[s].rx.clone()
+}
+
+test "a request goes to the service and its answer back" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            f.say(2, "GET / HTTP/1.1\r\n\r\n")
+            let s = visitor(mut c, mut f, service)
+            assert until("the request arrives", mut c, mut f) { mut _c, mut f => heard_by(mut f, s).view_of() == b"GET / HTTP/1.1\r\n\r\n" }
+            f.net.slots[s].tx.push_str("the answer")
+            f.net.slots[s].finishing = true
+            let _ = f.net.flush(s)
+            assert until("the answer arrives", mut c, mut f) { mut _c, mut f => f.count(.End, 2) == 1 }
+            assert f.data(2).view_of() == b"the answer"
+            f.out { mut o => surang.wire.push_end(mut o, 2) }
+            assert until("the stream is over", mut c, mut f) { mut c, mut _f => c.by_id.len() == 0 }
+            assert c.pool.free_bytes() == surang.flow.POOL
+            f.say(2, "late bytes")
+            steps(5, mut c, mut f)
+            assert f.links == 1 && c.stage is .Up
+        }?
+        let port_free = std.sys.Stdio.Capture.stdout_text()?
+        assert port_free.starts_with("https://demo.relay.test -> localhost:") && port_free.lines().len() == 1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    } }
+}
+
+test "a wrong token, a foreign certificate, another version and a refused name end the client" {
+    provide { Lab } {
+        let cases = [("token", "same token"), ("root", "did not prove"), ("name", "did not prove"), ("version", "version"), ("deny", "name is taken")]
+        for (case, said) in cases {
+            provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+                std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+                std.sys.DnsTable.set("other.test", ["127.0.0.1"])
+                let setup = Setup {
+                    token: if case == "token" { "wrong-wrong-wrong-wrong-wrong-wrong" } else { TOKEN },
+                    root: if case == "root" { surang.net.OTHER_ROOT } else { surang.net.TEST_ROOT },
+                    host: if case == "name" { "other.test" } else { "relay.test" },
+                }
+                with_world(move setup, .Http) { mut c, mut f, _s =>
+                    if case == "version" { f.version = 2 }
+                    if case == "deny" { f.deny = "the name is taken" }
+                    assert until(case, mut c, mut f) { mut c, mut _f => c.outcome is .Some(1) }
+                }?
+                let text = std.sys.Stdio.Capture.stderr_text()?
+                assert text.contains(said) && text.lines().len() == 1
+                assert !text.contains("wrong-wrong") && std.sys.Stdio.Capture.stdout_text()? == ""
+            }
+        }
+    }
+}
+
+test "frames that make no sense cost the link, not the client" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            for case in 0..16u64 {
+                assert start(mut c, mut f)
+                let links = f.links
+                f.out { mut o =>
+                    match case {
+                        0 => o.push_bytes([99, 0, 0, 1, 0, 0, 0, 0, 1])
+                        1 => o.push_bytes(surang.net.pattern(5000))
+                        2 => o.push_bytes([11, 255, 255, 255, 0, 0, 0, 2])
+                        3 => surang.wire.push_login(mut o, surang.wire.Login { version: 1, session: "00112233445566778899aabbccddeeff", proof: surang.auth.reach_proof("k", b"", "") })
+                        4 => surang.wire.push_claim(mut o, 1, spec(.Http, "demo"))
+                        5 => surang.wire.push_release(mut o, 1)
+                        6 => surang.wire.push_reach(mut o, 1, surang.wire.Reaching { name: "demo", proof: surang.auth.reach_proof("k", b"", "") })
+                        7 => surang.wire.push_challenge(mut o, [1; 32])
+                        8 => surang.wire.push_data(mut o, 2, "never opened")
+                        9 => surang.wire.push_end(mut o, 1)
+                        10 => surang.wire.push_open(mut o, 2, surang.wire.Opening { tunnel: 9, peer: "x" })
+                        11 => {
+                            surang.wire.push_open(mut o, 4, surang.wire.Opening { tunnel: 1, peer: "x" })
+                            surang.wire.push_open(mut o, 2, surang.wire.Opening { tunnel: 1, peer: "x" })
+                        }
+                        12 => {
+                            surang.wire.push_open(mut o, 2, surang.wire.Opening { tunnel: 1, peer: "x" })
+                            let _ = surang.wire.push_packet(mut o, 2, "a packet")
+                        }
+                        13 => {
+                            surang.wire.push_open(mut o, 2, surang.wire.Opening { tunnel: 1, peer: "x" })
+                            surang.wire.push_data(mut o, 2, surang.net.pattern(65537))
+                        }
+                        14 => {
+                            surang.wire.push_open(mut o, 2, surang.wire.Opening { tunnel: 1, peer: "x" })
+                            surang.wire.push_credit(mut o, 2, 0xffff_ffff)
+                        }
+                        _ => surang.wire.push_granted(mut o, 1, surang.wire.Grant { address: "x" })
+                    }
+                }
+                assert until("case $case is refused", mut c, mut f) { mut c, mut f =>
+                    c.retry_at = std.num.min(c.retry_at, 1)
+                    f.links > links
+                }
+                assert c.outcome is .None && c.by_id.len() == 0
+            }
+        }?
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.lines().filter({ x => x.contains("does not understand") }).len() == 16
+    } }
+}
+
+test "a relay that falls silent is left, before and after the login" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            f.greets = false
+            assert until("the relay accepts", mut c, mut f) { mut c, mut f => f.links == 1 && c.stage is .Greeting }
+            c.since -= PATIENCE
+            c.sweep_at = 0
+            f.greets = true
+            assert until("the client gives up on it", mut c, mut f) { mut c, mut _f => c.stage is .Apart }
+            f.drop_link()
+            assert start(mut c, mut f)
+            f.answers = false
+            c.heard -= SILENCE
+            c.sweep_at = 0
+            assert until("the client leaves", mut c, mut f) { mut c, mut _f => c.stage is .Apart }
+        }?
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.contains("does not answer; still trying") && text.contains("went silent")
+    } }
+}
+
+test "a relay that vanishes and returns gets the same session and names" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            f.say(2, "half a request")
+            let s = visitor(mut c, mut f, service)
+            f.accepts = false
+            f.drop_link()
+            assert until("the local connection closes", mut c, mut f) { mut _c, mut f =>
+                f.net.fill(s, 1024)
+                f.net.slots[s].ended || f.net.slots[s].broken
+            }
+            assert c.by_id.len() == 0 && c.stage is .Apart
+            f.accepts = true
+            assert start(mut c, mut f)
+            assert f.sessions.len() == 2 && f.sessions[0] == f.sessions[1]
+            f.open_stream(2, 1)
+            let _ = visitor(mut c, mut f, service)
+        }?
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.lines().len() == 2 && text.contains("lost the relay") && text.contains("again")
+        assert std.sys.Stdio.Capture.stdout_text()?.lines().len() == 1
+    } }
+}
+
+test "a relay that cannot be reached is tried again, and said once" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            let port = c.options.relay_port
+            c.options.relay_port = 1
+            let waits: Vec<u64> = []
+            for _ in 0..8 {
+                c.retry_at = 0
+                assert until("a try fails", mut c, mut f) { mut c, mut _f => c.stage is .Apart && c.retry_at != 0 }
+                waits.push(c.retry_at - std.num.min(c.retry_at, std.sys.Clock.now()))
+            }
+            assert waits[0] <= SECOND * 5 / 8 && waits[1] > waits[0] / 2 && waits[7] <= MAX_WAIT * 5 / 4 && waits[7] >= MAX_WAIT / 2
+            std.sys.DnsTable.remove("relay.test")
+            c.retry_at = 0
+            assert until("the name is gone", mut c, mut f) { mut c, mut _f => c.retry_at != 0 }
+            std.sys.DnsTable.set("relay.test", ["::1", "127.0.0.1"])
+            c.options.relay_port = port
+            c.retry_at = 0
+            c.since = 0
+            assert start(mut c, mut f)
+        }?
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert text.lines().len() == 2 && text.contains("cannot connect") && text.contains("cannot find the relay")
+    } }
+}
+
+test "a relay with too many clients is asked again" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            f.full = true
+            assert until("the login is refused twice", mut c, mut f) { mut _c, mut f => f.sessions.len() == 2 }
+            assert c.outcome is .None
+            f.full = false
+            assert start(mut c, mut f)
+        }?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("too many clients")
+    } }
+}
+
+test "a name lost to another client is asked for again" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            assert start(mut c, mut f)
+            f.drop_link()
+            f.deny = "the name is taken"
+            assert until("the claim is denied", mut c, mut f) { mut c, mut _f => c.held[0].claim_at != 0 }
+            assert c.outcome is .None
+            f.deny = ""
+            c.held[0].claim_at = 1
+            c.sweep_at = 0
+            assert start(mut c, mut f)
+        }?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("does not give back")
+    } }
+}
+
+test "a service that is down or never answers the dial resets only that stream" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        let setup = Setup { tunnels: [to_port(.Http, "down", 1), Tunnel { spec: spec(.Http, "lost"), target_host: "nowhere.test", target_port: 80 }] }
+        with_world(move setup, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            f.say(2, "anyone")
+            f.open_stream(4, 2)
+            assert until("both are reset", mut c, mut f) { mut _c, mut f => f.reset_code(2) is .Some(_) && f.reset_code(4) is .Some(_) }
+            assert f.reset_code(2) == .Some(1) && f.reset_code(4) == .Some(2)
+            c.homes[0] = [std.sys.SocketAddr.localhost(f.net.port(service))]
+            f.open_stream(6, 1)
+            assert until("it dials", mut c, mut f) { mut c, mut _f => c.by_id.len() == 1 }
+            sweep(mut c, std.sys.Clock.now() + PATIENCE)
+            assert until("the hanging dial is given up", mut c, mut f) { mut _c, mut f => f.reset_code(6) == .Some(2) }
+            assert c.stage is .Up && c.by_id.len() == 0 && f.links == 1
+        }?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("cannot find nowhere.test")
+    } }
+}
+
+test "localhost also means the IPv6 one" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            assert start(mut c, mut f)
+            let six = (try f.net.listen(std.sys.SocketAddr.localhost_v6(0))).ok() ?? 0
+            let port = f.net.port(six)
+            c.homes[0] = [std.sys.SocketAddr.localhost(port), std.sys.SocketAddr.localhost_v6(port)]
+            f.open_stream(2, 1)
+            f.say(2, "hello")
+            f.out { mut o => surang.wire.push_end(mut o, 2) }
+            let s = visitor(mut c, mut f, six)
+            assert until("the bytes moved over", mut c, mut f) { mut _c, mut f => heard_by(mut f, s).view_of() == b"hello" && f.net.slots[s].ended }
+        }?
+    } }
+}
+
+test "a service that dies in the middle of an answer delivers what it said" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            let s = visitor(mut c, mut f, service)
+            f.net.slots[s].tx.push_str("half an ans")
+            let _ = f.net.flush(s)
+            steps(3, mut c, mut f)
+            f.net.close(s)
+            assert until("the relay hears of it", mut c, mut f) { mut _c, mut f => f.count(.End, 2) + f.count(.Reset, 2) == 1 }
+            assert f.data(2).view_of() == b"half an ans"
+            for _ in 0..3 {
+                f.say(2, "more of the request")
+                steps(3, mut c, mut f)
+            }
+            assert until("writing to it fails", mut c, mut f) { mut _c, mut f => f.reset_code(2) == .Some(0) }
+            assert c.by_id.len() == 0 && f.links == 1
+        }?
+    } }
+}
+
+test "a stream that nobody reads does not hold back its neighbour" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            let slow = visitor(mut c, mut f, service)
+            f.net.slots[slow].tx.push_bytes(surang.net.pattern(3_000_000))
+            let _ = f.net.flush(slow)
+            f.out { mut o => surang.wire.push_data(mut o, 2, surang.net.pattern(65536)) }
+            steps(20, mut c, mut f)
+            assert f.data(2).len() == surang.flow.WINDOW
+            f.open_stream(4, 1)
+            f.say(4, "quick")
+            let fast = visitor(mut c, mut f, service)
+            f.net.slots[fast].tx.push_str("answer")
+            let _ = f.net.flush(fast)
+            assert until("the quick answer", mut c, mut f) { mut _c, mut f => f.data(4).view_of() == b"answer" && heard_by(mut f, fast).view_of() == b"quick" }
+            assert c.net.slots[c.streams[0].slot ?? 0].rx.len() <= CHUNK
+            f.out { mut o => surang.wire.push_credit(mut o, 2, 100_000) }
+            assert until("credit moves the slow one", mut c, mut f) { mut _c, mut f => f.data(2).len() == surang.flow.WINDOW + 100_000 }
+        }?
+    } }
+}
+
+test "many megabytes cross both ways without damage or allocation" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Tcp) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            let s = visitor(mut c, mut f, service)
+            let whole = surang.net.pattern(8_000_000)
+            let flow = surang.flow.Flow.new(2)
+            let pool = surang.flow.Pool.new(surang.flow.POOL)
+            let sent: u64 = 0
+            let got = std.bytes.Bytes.with_capacity(whole.len())
+            let warm: u64 = 0
+            let spent: u64 = 0
+            let end = std.sys.Clock.now() + 20 * SECOND
+            while got.len() < whole.len() && std.sys.Clock.now() < end {
+                if f.link is .Some(l) {
+                    let queued = f.net.backlog(l)
+                    let to = std.num.min(whole.len(), sent + 262144)
+                    sent += flow.send(whole.view_of()[sent..to], queued, mut f.net.slots[l].tx)
+                }
+                let before = std.perf.heap_allocs()
+                assert (try c.turn(STEP)).is_ok()
+                if got.len() > whole.len() / 2 {
+                    warm += 1
+                    spent += std.perf.heap_allocs() - before
+                }
+                f.net.fill(s, 262144)
+                f.net.slots[s].tx.push_bytes(f.net.slots[s].rx)
+                f.net.slots[s].rx.clear()
+                let _ = f.net.flush(s)
+                f.turn()
+                if f.link is .Some(l) {
+                    for x in f.frames {
+                        if x.tag is .Data {
+                            assert (try flow.received(x.body.len())).is_ok()
+                            got.push_bytes(x.body)
+                            flow.drained(x.body.len(), std.sys.Clock.now(), mut pool, mut f.net.slots[l].tx)
+                        }
+                        if x.tag is .Credit { assert (try flow.credited(x.body.view_of().load_u32_be(0))).is_ok() }
+                    }
+                }
+                f.frames.clear()
+            }
+            assert got.view_of() == whole.view_of()
+            assert warm > 10 && spent <= warm / 4
+        }?
+    } }
+}
+
+test "each visitor of a UDP tunnel has a socket of its own" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Udp) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            f.open_stream(4, 1)
+            f.out { mut o => { let _ = surang.wire.push_packet(mut o, 2, surang.net.pattern(9000)) } }
+            f.out { mut o => { let _ = surang.wire.push_packet(mut o, 4, "") } }
+            let from: Vec<std.sys.SocketAddr> = []
+            let sizes: Vec<u64> = []
+            assert until("both arrive", mut c, mut f) { mut _c, mut f =>
+                let into = std.bytes.Bytes.new()
+                if f.net.receive(service, mut into) is .Some(who) {
+                    from.push(who)
+                    sizes.push(into.len())
+                    let _ = f.net.send(service, .Some(who), "for ${into.len()}")
+                }
+                from.len() == 2
+            }
+            assert from[0].port() != from[1].port() && sizes[0] + sizes[1] == 9000
+            assert until("both are answered", mut c, mut f) { mut _c, mut f => f.count(.Packet, 2) == 1 && f.count(.Packet, 4) == 1 }
+            for x in f.frames {
+                if x.tag is .Packet { assert x.body.view_of() == std.bytes.of_str(if x.id == 2 { "for 9000" } else { "for 0" }).view_of() }
+            }
+            c.heard += PACKET_IDLE
+            sweep(mut c, std.sys.Clock.now() + PACKET_IDLE - SECOND)
+            assert c.by_id.len() == 2
+            sweep(mut c, std.sys.Clock.now() + PACKET_IDLE + SECOND)
+            assert c.by_id.len() == 0
+            assert until("idle ones are reset", mut c, mut f) { mut _c, mut f => f.reset_code(2) == .Some(0) && f.reset_code(4) == .Some(0) }
+        }?
+    } }
+}
+
+test "a flood of packets is dropped when the link is full" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Udp) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            f.out { mut o => { let _ = surang.wire.push_packet(mut o, 2, "me") } }
+            let into = std.bytes.Bytes.new()
+            let who: Option<std.sys.SocketAddr> = .None
+            assert until("a visitor", mut c, mut f) { mut _c, mut f =>
+                who = f.net.receive(service, mut into)
+                who is .Some(_)
+            }
+            f.reads = false
+            let packet = surang.net.pattern(9000)
+            for _ in 0..1000 {
+                for _ in 0..4 { let _ = f.net.send(service, who, packet) }
+                let _ = try c.turn(0)
+            }
+            let left = c.net.backlog(c.link)
+            assert left >= PACKET_LIMIT && left < PACKET_LIMIT + 100_000
+            f.reads = true
+            assert until("the queue empties", mut c, mut f) { mut c, mut _f => c.net.backlog(c.link) == 0 }
+            assert c.stage is .Up && f.links == 1
+        }?
+    } }
+}
+
+test "a private tunnel is reached with a proof bound to this link" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        let spare = surang.net.Loop.open()?
+        let free = (try spare.listen(std.sys.SocketAddr.localhost(0))).ok()
+        let port = if free is .Some(d) { spare.port(d) } else { 0 }
+        spare.shutdown()
+        with_world(Setup { reaches: [Reach { name: "vault", key: TOKEN, local_port: port }] }, .Tcp) { mut c, mut f, _service =>
+            assert start(mut c, mut f)
+            let guest = (try f.net.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall())).ok() ?? 0
+            f.net.slots[guest].tx.push_str("open up")
+            assert until("the request to reach", mut c, mut f) { mut _c, mut f =>
+                let _ = f.net.flush(guest)
+                f.data(1).view_of() == b"open up"
+            }
+            assert f.frames[f.frames.len() - 2].tag is .Reach
+            let asked = std.json.decode_bytes<surang.wire.Reaching>(f.frames[f.frames.len() - 2].body) ?? surang.wire.Reaching { name: "", proof: "" }
+            assert asked.name == "vault" && surang.auth.reach_ok(TOKEN, f.challenge, "vault", asked.proof)
+            assert !surang.auth.reach_ok(TOKEN, [8; 32], "vault", asked.proof)
+            f.say(1, "welcome")
+            assert until("the answer", mut c, mut f) { mut _c, mut f => heard_by(mut f, guest).view_of() == b"welcome" }
+            for id in [1u32, 3] {
+                if id == 3 { let _ = try f.net.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall()) }
+                assert until("a stream to refuse", mut c, mut f) { mut _c, mut f => f.count(.Reach, id) == 1 }
+                f.out { mut o => surang.wire.push_reset(mut o, id, .Denied) }
+                assert until("it closes", mut c, mut f) { mut c, mut _f => c.by_id.len() == 0 }
+            }
+            f.accepts = false
+            f.drop_link()
+            assert until("the link is gone", mut c, mut f) { mut c, mut _f => c.stage is .Apart }
+            let early = (try f.net.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall())).ok() ?? 0
+            assert until("nobody waits without a link", mut c, mut f) { mut _c, mut f =>
+                f.net.fill(early, 10)
+                f.net.slots[early].ended || f.net.slots[early].broken
+            }
+        }?
+        assert std.sys.Stdio.Capture.stdout_text()? == "localhost:$port -> vault\n"
+        assert std.sys.Stdio.Capture.stderr_text()?.lines().filter({ x => x.contains("key file") }).len() == 1
+    } }
+}
+
+test "pings are answered, sent, and hurried after sleep" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            assert start(mut c, mut f)
+            f.out { mut o => surang.wire.push_ping(mut o, 0x0102_0304_0506_0708) }
+            assert until("a pong", mut c, mut f) { mut _c, mut f => f.count(.Pong, 0) == 1 }
+            c.pinged -= PING_EVERY
+            c.sweep_at = 0
+            assert until("a ping", mut c, mut f) { mut _c, mut f => f.count(.Ping, 0) == 1 }
+            assert until("its pong", mut c, mut f) { mut c, mut _f => c.heard > c.pinged }
+            f.answers = false
+            c.seen_wall -= 3_600_000_000_000
+            assert until("a ping after an hour of sleep", mut c, mut f) { mut _c, mut f => f.count(.Ping, 0) == 2 }
+            let left = c.heard + SILENCE - std.sys.Clock.now()
+            assert c.stage is .Up && left <= AFTER_SLEEP && left > AFTER_SLEEP / 2
+            f.answers = true
+            f.out { mut o => surang.wire.push_pong(mut o, 0) }
+            assert until("the link lives on", mut c, mut f) { mut c, mut _f => c.heard + SILENCE > std.sys.Clock.now() + PING_EVERY }
+        }?
+    } }
+}
+
+test "a client that stops gives its tunnels back" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup {}, .Http) { mut c, mut f, _service =>
+            assert start(mut c, mut f)
+            let began = std.sys.Clock.now()
+            part(mut c)
+            assert std.sys.Clock.now() - began < SECOND
+            let released = false
+            for _ in 0..50 {
+                f.turn()
+                if f.count(.Release, 1) == 1 { released = true }
+            }
+            assert released
+        }?
+    } }
+}
+
+test "settings with a flaw stop before anything is dialed" {
+    provide { Lab } { provide { std.sys.Stdio.Capture } {
+        let options = Options { relay_host: "relay.test", relay_port: 1, ca: .None, token: TOKEN, tunnels: [to_port(.Http, "Not A Name", 80)], reaches: [], inspect: .None }
+        assert run(options) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("lowercase letters")
+    } }
+}
+
+test "the inspector watches without touching the bytes, and replays" {
+    provide { Lab } { provide { std.sys.Dns.Memory, std.sys.Stdio.Capture } {
+        std.sys.DnsTable.set("relay.test", ["127.0.0.1"])
+        with_world(Setup { inspect: .Some(0) }, .Http) { mut c, mut f, service =>
+            assert start(mut c, mut f)
+            f.open_stream(2, 1)
+            let asked = "POST /pay HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nmoney"
+            f.say(2, asked)
+            let s = visitor(mut c, mut f, service)
+            assert until("the request arrives whole", mut c, mut f) { mut _c, mut f => heard_by(mut f, s).view_of() == std.bytes.of_str(asked).view_of() }
+            let answer = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfine"
+            f.net.slots[s].tx.push_str(answer)
+            assert until("the answer arrives whole", mut c, mut f) { mut _c, mut f => f.data(2).view_of() == std.bytes.of_str(answer).view_of() }
+            let port = if c.inspector is .Some(p) { p.port() } else { 0 }
+            let page = (try f.net.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall())).ok() ?? 0
+            f.net.slots[page].tx.push_str("POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost:$port\r\nOrigin: http://localhost:$port\r\n\r\n")
+            let again = visitor(mut c, mut f, service)
+            assert until("the same request once more", mut c, mut f) { mut _c, mut f => heard_by(mut f, again).view_of() == std.bytes.of_str(asked).view_of() }
+            assert until("the page says so", mut c, mut f) { mut _c, mut f => heard_by(mut f, page).view_of().starts_with(b"HTTP/1.1 202") }
+            assert f.count(.Data, 2) == 1 && f.links == 1
+        }?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("http://localhost:")
+    } }
+}

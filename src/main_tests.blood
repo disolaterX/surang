@@ -1,0 +1,133 @@
+namespace surang
+
+const TOKEN: str = "0123456789abcdef0123456789abcdef"
+
+layer Desk = { std.sys.MemFs, std.sys.Env.Test, std.sys.Random.Live }
+
+fn ask(line: str) -> Result<Order, surang.config.Fault> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let words = if line.is_empty() { [] } else { line.split(" ") }
+    try understand(words)
+}
+
+fn printed(line: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match ask(line) {
+        .Ok(.Print(text)) => text.clone()
+        _ => ""
+    }
+}
+
+fn wanted(line: str) -> Option<surang.client.Options> needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    match ask(line) {
+        .Ok(.Client(o)) => .Some(o.clone())
+        _ => .None
+    }
+}
+
+fn furnish() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("SURANG_TOKEN", TOKEN)
+    std.sys.Env.Test.set("SURANG_RELAY", "relay.test")
+    std.sys.write_text("/key", TOKEN)?
+}
+
+test "client commands become tunnels" {
+    provide { Desk } {
+        furnish()?
+        let web = wanted("http 3000 demo --login kim:open:sesame --allow 10.0.0.0/8 --allow ::1 --limit=5MB --shared --inspect 4040 --host rewrite") ?? fail std.NotFound {}
+        assert web.inspect == .Some(4040) && web.relay_host == "relay.test" && web.token == TOKEN
+        assert web.tunnels[0].spec == surang.wire.Spec { kind: .Http, name: "demo", login: "kim:open:sesame", host: "localhost:3000", allow: ["10.0.0.0/8", "::1"], limit: 5_000_000, shared: true }
+        let plain = wanted("http 127.0.0.1:80 --relay other:1") ?? fail std.NotFound {}
+        assert plain.tunnels[0].spec == surang.wire.Spec { kind: .Http } && plain.relay_host == "other" && plain.relay_port == 1
+        let ssh = wanted("tcp 22 20001") ?? fail std.NotFound {}
+        assert ssh.tunnels[0].spec == surang.wire.Spec { kind: .Tcp, port: 20001 } && ssh.tunnels[0].target_port == 22
+        let game = wanted("udp 9000") ?? fail std.NotFound {}
+        assert game.tunnels[0].spec == surang.wire.Spec { kind: .Udp }
+        let db = wanted("private 5432 vault --key-file /key") ?? fail std.NotFound {}
+        assert db.tunnels[0].spec == surang.wire.Spec { kind: .Private, name: "vault", key: TOKEN }
+        let use = wanted("reach vault 5433 --key-file /key") ?? fail std.NotFound {}
+        assert use.tunnels.is_empty() && use.reaches[0].name == "vault" && use.reaches[0].key == TOKEN && use.reaches[0].local_port == 5433
+    }
+}
+
+test "mistakes say what to do" {
+    provide { Desk } {
+        furnish()?
+        let cases = [
+            ("", "surang help"),
+            ("htpp 3000", "did you mean http?"),
+            ("fly", "surang help"),
+            ("http", "surang http 3000"),
+            ("http 1 a b", "`b`"),
+            ("http notaport", "PORT or HOST:PORT"),
+            ("http 3000 --nonsense", "surang help http"),
+            ("http 3000 --alow 1.1.1.1", "did you mean --allow?"),
+            ("tcp 22 --login a:bbbbbbbb", "unknown option --login"),
+            ("http 3000 --limit", "--limit SPEED"),
+            ("http 3000 --limit --shared", "--limit SPEED"),
+            ("http 3000 --shared=yes", "no value"),
+            ("http 3000 --limit fast", "--limit"),
+            ("http 3000 --allow 300.1.1.1", "300.1.1.1"),
+            ("http 3000 Not_OK", "lowercase"),
+            ("http 3000 --inspect x", "--inspect"),
+            ("tcp 22 70000", "65535"),
+            ("private 5432 vault", "--key-file"),
+            ("reach vault 5433", "--key-file"),
+            ("reach Vault 5433 --key-file /key", "Vault"),
+            ("reach vault 5433 --key-file /none", "/none"),
+            ("http 3000 --token $TOKEN", "did you mean"),
+            ("up", "surang.toml"),
+            ("relay", "--domain"),
+            ("relay --domain a.b --cert c", "--key"),
+            ("relay --domain A_b --cert c --key k", "--domain"),
+            ("relay --domain a.b --cert c --key k --ports 9-3", "above"),
+            ("relay --domain a.b --cert c --key k --ports 9", "range"),
+            ("relay --domain a.b --cert c --key k --http 80", "--http"),
+            ("relay --domain a.b --cert c --key k --max-streams 0", "--max-streams"),
+        ]
+        for (line, word) in cases {
+            let got = ask(line)
+            let .Err(e) = got else {
+                std.test.fail_msg("accepted: $line")
+                continue
+            }
+            if !e.why.contains(word) { std.test.fail_msg("$line: `${e.why}` does not mention $word") }
+        }
+    }
+}
+
+test "the relay gets every option" {
+    provide { Desk } {
+        furnish()?
+        let got = ask("relay --domain t.example.com --cert c --key k --link 127.0.0.1:7 --http 0.0.0.0:80 --https [::]:443 --behind-proxy --ports 5-9 --status 127.0.0.1:1 --max-streams 12")
+        let .Ok(.Relay(o)) = got else { return std.test.fail_msg("refused") }
+        assert o.domain == "t.example.com" && o.cert == "c" && o.key == "k" && o.token == TOKEN
+        assert o.link == std.sys.SocketAddr.localhost(7) && o.http == .Some(std.sys.SocketAddr.unspecified(80)) && o.https == .Some(std.sys.SocketAddr.unspecified_v6(443))
+        assert o.behind_proxy && o.first_port == 5 && o.last_port == 9 && o.status == .Some(std.sys.SocketAddr.localhost(1)) && o.max_streams == 12
+        let short = ask("relay --domain t.example.com --cert c --key k")
+        let .Ok(.Relay(d)) = short else { return std.test.fail_msg("refused") }
+        assert d.link == std.sys.SocketAddr.unspecified(7000) && d.http is .None && d.https is .None && d.status is .None && !d.behind_proxy
+        assert d.first_port == 20000 && d.last_port == 20099 && d.max_streams == 256
+    }
+}
+
+test "help, version, token and check print and do nothing else" {
+    provide { Desk } {
+        furnish()?
+        assert printed("--version") == "surang 0.1.0\n"
+        for c in commands() {
+            assert printed("help").contains(c.about) && printed("help ${c.name}").contains(c.usage) && printed("${c.name} --help") == printed("help ${c.name}")
+            for f in flags() { assert !c.flags.split(" ").contains(f.name) || printed("help ${c.name}").contains(f.help) }
+        }
+        let token = printed("token")
+        assert token.len() == 65 && token != printed("token") && surang.auth.token_flaw(token.trim()) is .None
+        std.sys.write_text("surang.toml", "[tunnel.demo]\nhttp = 3000\n[tunnel.ssh]\ntcp = 22\nport = 20001\n")?
+        let said = printed("check")
+        assert said.contains("relay.test:7000") && said.contains("http demo for localhost:3000") && said.contains("tcp port 20001 for localhost:22")
+        assert !said.contains(TOKEN)
+        assert (wanted("up") ?? fail std.NotFound {}).tunnels.len() == 2
+        std.sys.write_text("/bad.toml", "[tunnel.demo]\nhttp = 3000\ncolour = 1\n")?
+        let bad = ask("check /bad.toml")
+        assert bad is .Err(e) && e.why.contains("/bad.toml line 3")
+        std.sys.write_text("/none.toml", "")?
+        assert ask("up /none.toml").is_err()
+    }
+}

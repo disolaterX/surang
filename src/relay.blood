@@ -1,0 +1,21 @@
+namespace surang.relay
+
+pub struct Options {
+    pub domain: str
+    pub token: str
+    pub link: std.sys.SocketAddr
+    pub cert: str
+    pub key: str
+    pub http: Option<std.sys.SocketAddr>
+    pub https: Option<std.sys.SocketAddr>
+    pub behind_proxy: bool
+    pub first_port: u16
+    pub last_port: u16
+    pub status: Option<std.sys.SocketAddr>
+    pub max_streams: u64
+}
+
+pub fn run(_options: Options) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("relay not built")
+    1
+}

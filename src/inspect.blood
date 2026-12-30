@@ -1,0 +1,886 @@
+namespace surang.inspect
+
+priv const KEEP: u64 = 100
+priv const MAX_BODY: u64 = 65536
+priv const MAX_HELD: u64 = 16777216
+priv const MAX_WAITING: u64 = 8
+priv const MAX_GUESTS: u64 = 32
+priv const MAX_LISTED: u64 = 512
+priv const MAX_DUMP: u64 = 1024
+priv const CHUNK: u64 = 65536
+priv const PAGE_TIME: u64 = 10_000_000_000
+priv const REPLAY_TIME: u64 = 30_000_000_000
+
+@derive(Copy, Eq)
+priv enum State {
+    Waiting
+    Answering
+    Done
+    Cut
+    Upgraded
+}
+
+priv struct Side {
+    head: std.bytes.Bytes
+    body: std.bytes.Bytes
+    size: u64 = 0
+    chunked: bool = false
+    ended: bool = false
+}
+
+priv struct Exchange {
+    id: u64 = 0
+    tunnel: u64 = 0
+    replay_of: u64 = 0
+    state: State = .Waiting
+    status: u16 = 0
+    started_ms: u64 = 0
+    began: u64 = 0
+    took: u64 = 0
+    method: str = ""
+    path: str = ""
+    request: Side
+    response: Side
+}
+
+@derive(Copy)
+priv struct Pending {
+    id: u64
+    request: surang.http.Request
+}
+
+priv struct Reader {
+    head: std.bytes.Bytes
+    scan: surang.http.Scan
+    body: Option<surang.http.Body> = .None
+}
+
+priv struct Tap {
+    used: bool = false
+    blind: bool = false
+    tunnel: u64 = 0
+    replay_of: u64 = 0
+    sending: u64 = 0
+    asking: Reader
+    answering: Reader
+    waiting: Vec<Pending> = []
+}
+
+priv struct Guest {
+    slot: u64
+    since: u64
+    answered: bool = false
+    scan: surang.http.Scan
+    replay: Option<Replay> = .None
+}
+
+@derive(Copy)
+priv struct Replay {
+    tap: u64
+    tunnel: u64
+    attempt: u64
+    heard: bool
+}
+
+/// Watches the HTTP streams of this client and shows them on a page that only this machine can open.
+pub struct Inspector {
+    priv door: u64
+    priv port: u16
+    priv names: Vec<str>
+    priv ring: Vec<Exchange>
+    priv newest: u64 = 0
+    priv oldest: u64 = 1
+    priv held: u64 = 0
+    priv version: u64 = 1
+    priv taps: Vec<Tap> = []
+    priv vacant: Vec<u64> = []
+    priv guests: Vec<Guest> = []
+    priv fields: surang.http.Fields
+}
+
+@derive(std.Json)
+priv struct Row {
+    id: u64
+    tunnel: str
+    method: str
+    path: str
+    status: u16
+    state: str
+    started_ms: u64
+    took_us: u64
+    replay_of: u64
+}
+
+@derive(std.Json)
+priv struct Listing {
+    version: u64
+    rows: Vec<Row>
+}
+
+@derive(std.Json)
+priv struct Header {
+    name: str
+    value: str
+    secret: bool
+}
+
+@derive(std.Json)
+priv struct Part {
+    start: str
+    headers: Vec<Header>
+    text: str
+    binary: bool
+    size: u64
+    kept: u64
+    whole: bool
+}
+
+@derive(std.Json)
+priv struct Detail {
+    row: Row
+    request: Part
+    response: Part
+    replayable: bool
+}
+
+priv fn side() -> Side { Side { head: std.bytes.Bytes.new(), body: std.bytes.Bytes.new() } }
+
+priv fn reader() -> Reader { Reader { head: std.bytes.Bytes.new(), scan: surang.http.Scan.new() } }
+
+priv fn blank() -> Exchange { Exchange { request: side(), response: side() } }
+
+/// `names` are the tunnels by index, for people to read.
+pub fn Inspector.open(mut net: surang.net.Loop, port: u16, move names: Vec<str>) -> Inspector needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let door = net.listen(std.sys.SocketAddr.localhost(port))?
+    let ring: Vec<Exchange> = []
+    for _ in 0..KEEP { ring.push(blank()) }
+    Inspector { door, port: net.port(door), names: move names, ring: move ring, fields: surang.http.Fields.new() }
+}
+
+pub fn Inspector.port(b: Inspector) -> u16 { b.port }
+
+pub fn Inspector.name(mut b: Inspector, tunnel: u64, move name: str) {
+    b.names[tunnel] = move name
+    b.version += 1
+}
+
+/// Starts to watch one stream; the answer names it in the other calls.
+pub fn Inspector.watch(mut b: Inspector, tunnel: u64) -> u64 { b.tap(tunnel, 0) }
+
+priv fn Inspector.tap(mut b: Inspector, tunnel: u64, replay_of: u64) -> u64 {
+    let i = b.vacant.pop() ?? {
+        b.taps.push(Tap { asking: reader(), answering: reader() })
+        b.taps.len() - 1
+    }
+    b.taps[i] = Tap { used: true, tunnel, replay_of, asking: reader(), answering: reader() }
+    i
+}
+
+priv fn place_of(b: Inspector, id: u64) -> Option<u64> {
+    let i = id % KEEP
+    if id != 0 && b.ring[i].id == id { .Some(i) } else { .None }
+}
+
+priv fn weight(e: Exchange) -> u64 {
+    e.request.head.len() + e.request.body.len() + e.response.head.len() + e.response.body.len()
+}
+
+priv fn Inspector.forget(mut b: Inspector, i: u64) {
+    b.held -= weight(b.ring[i])
+    b.ring[i] = blank()
+}
+
+priv fn Inspector.fits(mut b: Inspector) -> bool {
+    while b.held > MAX_HELD && b.oldest <= b.newest {
+        if place_of(b, b.oldest) is .Some(i) { b.forget(i) }
+        b.oldest += 1
+    }
+    b.held <= MAX_HELD
+}
+
+priv fn Inspector.go_blind(mut b: Inspector, t: u64, state: State, now: u64) {
+    if b.taps[t].blind { return }
+    b.taps[t].blind = true
+    b.held -= b.taps[t].asking.head.len() + b.taps[t].answering.head.len()
+    b.taps[t].asking = reader()
+    b.taps[t].answering = reader()
+    let waiting = std.mem.take(mut b.taps[t].waiting)
+    for p in waiting { b.settle(p.id, state, now) }
+}
+
+priv fn Inspector.settle(mut b: Inspector, id: u64, state: State, now: u64) {
+    let .Some(i) = place_of(b, id) else { return }
+    b.ring[i].state = state
+    b.ring[i].took = now - std.num.min(b.ring[i].began, now)
+    b.version += 1
+}
+
+priv fn Inspector.gather(mut b: Inspector, t: u64, answer: bool, d: [u8]) -> (u64, bool) fails { surang.http.Refused } {
+    let r = if answer { std.mem.replace(mut b.taps[t].answering, reader()) } else { std.mem.replace(mut b.taps[t].asking, reader()) }
+    let before = r.head.len()
+    let taken = std.num.min(d.len(), surang.http.MAX_HEAD - before)
+    r.head.push_bytes(d[..taken])
+    let end = try r.scan.find_end(r.head)
+    let whole = end is .Ok(.Some(_))
+    if end is .Ok(.Some(at)) { r.head.truncate(at) }
+    let used = r.head.len() - before
+    b.held += used
+    if answer { b.taps[t].answering = move r } else { b.taps[t].asking = move r }
+    let _ = end?
+    if !b.fits() { fail surang.http.Refused { status: 503 } }
+    (used, whole)
+}
+
+priv fn Inspector.keep(mut b: Inspector, id: u64, answer: bool, d: [u8]) {
+    let .Some(i) = place_of(b, id) else { return }
+    let kept = if answer { hold(mut b.ring[i].response, d) } else { hold(mut b.ring[i].request, d) }
+    b.held += kept
+    let _ = b.fits()
+}
+
+priv fn hold(mut s: Side, d: [u8]) -> u64 {
+    let n = std.num.min(d.len(), MAX_BODY - s.body.len())
+    s.body.push_bytes(d[..n])
+    s.size += d.len()
+    n
+}
+
+/// Bytes on their way to the service.
+pub fn Inspector.asked(mut b: Inspector, t: u64, d: [u8], now: u64) needs { std.sys.Clock } {
+    let at: u64 = 0
+    try {
+        while at < d.len() && !b.taps[t].blind { at += b.ask(t, d[at..], now)? }
+    } catch { surang.http.Refused { .. } => b.go_blind(t, .Cut, now) }
+}
+
+priv fn Inspector.ask(mut b: Inspector, t: u64, d: [u8], now: u64) -> u64 needs { std.sys.Clock } fails { surang.http.Refused } {
+    if b.taps[t].asking.body is .Some(open) {
+        let body = open
+        let n = body.take(d)?
+        b.taps[t].asking.body = .Some(body)
+        b.keep(b.taps[t].sending, false, d[..n])
+        if body.is_done() { b.asked_all(t) }
+        return n
+    }
+    let (n, whole) = b.gather(t, false, d)?
+    if !whole { return n }
+    if b.taps[t].waiting.len() == MAX_WAITING { fail surang.http.Refused { status: 503 } }
+    let head = std.mem.replace(mut b.taps[t].asking.head, std.bytes.Bytes.new())
+    b.taps[t].asking.scan = surang.http.Scan.new()
+    b.held -= head.len()
+    let request = surang.http.parse_request(head, mut b.fields)?
+    let id = b.record(t, request, move head, now)
+    b.taps[t].waiting.push(Pending { id, request })
+    b.taps[t].sending = id
+    let body = surang.http.Body.new(request.framing)
+    b.taps[t].asking.body = .Some(body)
+    if body.is_done() { b.asked_all(t) }
+    n
+}
+
+priv fn Inspector.asked_all(mut b: Inspector, t: u64) {
+    b.taps[t].asking.body = .None
+    if place_of(b, b.taps[t].sending) is .Some(i) { b.ring[i].request.ended = true }
+}
+
+priv fn Inspector.record(mut b: Inspector, t: u64, request: surang.http.Request, move head: std.bytes.Bytes, now: u64) -> u64 needs { std.sys.Clock } {
+    b.newest += 1
+    let id = b.newest
+    let i = id % KEEP
+    b.forget(i)
+    b.held += head.len()
+    b.ring[i] = Exchange {
+        id,
+        tunnel: b.taps[t].tunnel,
+        replay_of: b.taps[t].replay_of,
+        started_ms: (std.sys.Clock.wall().ns / 1_000_000).to_u64(),
+        began: now,
+        method: std.text.from_utf8_lossy(request.method.of(head)),
+        path: std.text.from_utf8_lossy(request.target.of(head)),
+        request: Side { chunked: request.framing is .Chunked, head: move head, body: std.bytes.Bytes.new() },
+        response: side(),
+    }
+    let _ = b.fits()
+    b.version += 1
+    id
+}
+
+/// Bytes on their way back from the service.
+pub fn Inspector.answered(mut b: Inspector, t: u64, d: [u8], now: u64) {
+    let at: u64 = 0
+    try {
+        while at < d.len() && !b.taps[t].blind { at += b.answer(t, d[at..], now)? }
+    } catch { surang.http.Refused { .. } => b.go_blind(t, .Cut, now) }
+}
+
+priv fn Inspector.answer(mut b: Inspector, t: u64, d: [u8], now: u64) -> u64 fails { surang.http.Refused } {
+    if b.taps[t].waiting.is_empty() { fail surang.http.Refused { status: 502 } }
+    let p = b.taps[t].waiting[0]
+    if b.taps[t].answering.body is .Some(open) {
+        let body = open
+        let n = body.take(d)?
+        b.taps[t].answering.body = .Some(body)
+        b.keep(p.id, true, d[..n])
+        if body.is_done() { b.answered_all(t, now) }
+        return n
+    }
+    let (n, whole) = b.gather(t, true, d)?
+    if !whole { return n }
+    let head = std.mem.replace(mut b.taps[t].answering.head, std.bytes.Bytes.new())
+    b.taps[t].answering.scan = surang.http.Scan.new()
+    b.held -= head.len()
+    let response = surang.http.parse_response(head, p.request, mut b.fields)?
+    if response.status < 200 && !response.upgrade { return n }
+    if place_of(b, p.id) is .Some(i) {
+        b.held += head.len()
+        b.ring[i].status = response.status
+        b.ring[i].state = .Answering
+        b.ring[i].response = Side { chunked: response.framing is .Chunked, head: move head, body: std.bytes.Bytes.new() }
+        b.version += 1
+        let _ = b.fits()
+    }
+    if response.upgrade {
+        b.go_blind(t, .Upgraded, now)
+        return n
+    }
+    let body = surang.http.Body.new(response.framing)
+    b.taps[t].answering.body = .Some(body)
+    if body.is_done() { b.answered_all(t, now) }
+    n
+}
+
+priv fn Inspector.answered_all(mut b: Inspector, t: u64, now: u64) {
+    b.taps[t].answering.body = .None
+    let p = b.taps[t].waiting.remove(0) catch { std.NotFound {} => return }
+    if place_of(b, p.id) is .Some(i) { b.ring[i].response.ended = true }
+    b.settle(p.id, .Done, now)
+}
+
+/// The stream is over. `clean` says the service ended it, which is how some answers finish.
+pub fn Inspector.unwatch(mut b: Inspector, t: u64, clean: bool, now: u64) {
+    if !b.taps[t].used { return }
+    let open_ended = b.taps[t].waiting.len() > 0 && clean && b.taps[t].answering.body is .Some(_) && b.ends_by_close(b.taps[t].waiting[0].id)
+    if open_ended { b.answered_all(t, now) }
+    b.go_blind(t, .Cut, now)
+    b.taps[t].used = false
+    b.vacant.push(t)
+}
+
+priv fn Inspector.ends_by_close(b: Inspector, id: u64) -> bool {
+    let .Some(i) = place_of(b, id) else { return false }
+    let head = b.ring[i].response.head.view_of()
+    !b.ring[i].response.chunked && !has_field(head, "content-length")
+}
+
+priv fn has_field(head: [u8], name: str) -> bool {
+    let at: u64 = 0
+    while at < head.len() {
+        let from = at
+        let end = std.bytes.next_line(head, mut at)
+        let colon = head.find_byte(from, end, ':')
+        if std.bytes.eq_ignore_ascii_case(head, from, colon, name) { return true }
+    }
+    false
+}
+
+/// Handles a socket the client does not know: the page's door, its visitors and replays.
+pub fn Inspector.turn(mut b: Inspector, mut net: surang.net.Loop, slot: u64, homes: [Vec<std.sys.SocketAddr>], now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    if slot == b.door {
+        while net.accept(b.door, false) is .Some(s) {
+            if b.guests.len() >= MAX_GUESTS { net.close(s) } else { b.guests.push(Guest { slot: s, since: now, scan: surang.http.Scan.new() }) }
+        }
+        return
+    }
+    for g in 0..b.guests.len() {
+        if b.guests[g].slot != slot { continue }
+        let over = if b.guests[g].replay is .Some(r) { b.replaying(mut net, g, r, homes, now) } else { b.visited(mut net, g, homes, now) }
+        if over { b.dismiss(mut net, g, now) }
+        return
+    }
+}
+
+priv fn Inspector.dismiss(mut b: Inspector, mut net: surang.net.Loop, g: u64, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if b.guests[g].replay is .Some(r) { b.unwatch(r.tap, net.slots[b.guests[g].slot].ended, now) }
+    net.close(b.guests[g].slot)
+    let _ = b.guests.swap_remove(g) catch { std.NotFound {} => return }
+}
+
+/// Closes page visitors and replays that take too long.
+pub fn Inspector.sweep(mut b: Inspector, mut net: surang.net.Loop, now: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let g = b.guests.len()
+    while g > 0 {
+        g -= 1
+        let most = if b.guests[g].replay is .Some(_) { REPLAY_TIME } else { PAGE_TIME }
+        if now >= b.guests[g].since + most { b.dismiss(mut net, g, now) }
+    }
+}
+
+priv fn Inspector.replaying(mut b: Inspector, mut net: surang.net.Loop, g: u64, replay: Replay, homes: [Vec<std.sys.SocketAddr>], now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let s = b.guests[g].slot
+    if net.slots[s].opening { return false }
+    if net.slots[s].broken && !replay.heard && replay.attempt + 1 < homes[replay.tunnel].len() {
+        let next = try net.dial(homes[replay.tunnel][replay.attempt + 1], false, std.sys.Clock.wall())
+        let .Ok(other) = next else { return true }
+        net.slots[other].tx = std.mem.replace(mut net.slots[s].tx, std.bytes.Bytes.new())
+        net.close(s)
+        net.touch(other)
+        b.guests[g].slot = other
+        b.guests[g].replay = .Some(Replay { attempt: replay.attempt + 1, ..replay })
+        return false
+    }
+    net.fill(s, CHUNK)
+    if net.slots[s].rx.len() > 0 { b.guests[g].replay = .Some(Replay { heard: true, ..replay }) }
+    b.answered(replay.tap, net.slots[s].rx, now)
+    net.slots[s].rx.clear()
+    let _ = net.flush(s)
+    if net.has_more(s) { net.touch(s) }
+    net.slots[s].ended || net.slots[s].broken || b.taps[replay.tap].blind || b.taps[replay.tap].waiting.is_empty()
+}
+
+priv fn Inspector.visited(mut b: Inspector, mut net: surang.net.Loop, g: u64, homes: [Vec<std.sys.SocketAddr>], now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let s = b.guests[g].slot
+    if !b.guests[g].answered {
+        net.fill(s, surang.http.MAX_HEAD)
+        let rx = std.mem.replace(mut net.slots[s].rx, std.bytes.Bytes.new())
+        let end = try b.guests[g].scan.find_end(rx)
+        let page: Option<Answer> = match end {
+            .Ok(.Some(at)) => .Some(b.respond(mut net, rx.view_of()[..at], homes, now))
+            .Ok(.None) => .None
+            .Err(_) => .Some(plain(400, "this is not an HTTP request"))
+        }
+        net.slots[s].rx = move rx
+        if page is .Some(a) {
+            write(mut net.slots[s].tx, a)
+            net.slots[s].finishing = true
+            b.guests[g].answered = true
+        }
+    }
+    let _ = net.flush(s)
+    net.slots[s].shut || net.slots[s].broken || (net.slots[s].ended && !b.guests[g].answered)
+}
+
+priv struct Answer {
+    status: u16
+    kind: str
+    body: str
+}
+
+priv fn plain(status: u16, text: str) -> Answer { Answer { status, kind: "text/plain; charset=utf-8", body: text.clone() } }
+
+priv fn json(status: u16, move body: str) -> Answer { Answer { status, kind: "application/json", body: move body } }
+
+priv fn write(mut out: std.bytes.Bytes, a: Answer) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(a.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(surang.http.reason(a.status))
+    out.push_str("\r\n")
+    surang.http.push_field(mut out, "Content-Type", a.kind)
+    surang.http.push_field(mut out, "Content-Length", "${a.body.len()}")
+    surang.http.push_field(mut out, "Cache-Control", "no-store")
+    surang.http.push_field(mut out, "X-Content-Type-Options", "nosniff")
+    surang.http.push_field(mut out, "Referrer-Policy", "no-referrer")
+    surang.http.push_field(mut out, "Cross-Origin-Resource-Policy", "same-origin")
+    surang.http.push_field(mut out, "Content-Security-Policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+    out.push_str("Connection: close\r\n\r\n")
+    out.push_str(a.body)
+}
+
+priv fn is_local(host: [u8]) -> bool {
+    let name = host[..host.find_byte(0, host.len(), ':')]
+    name.eq(b"localhost") || name.eq(b"127.0.0.1")
+}
+
+priv fn is_same_origin(origin: [u8], host: [u8]) -> bool {
+    origin.starts_with(b"http://") && origin[7..].eq(host)
+}
+
+priv fn Inspector.respond(mut b: Inspector, mut net: surang.net.Loop, head: [u8], homes: [Vec<std.sys.SocketAddr>], now: u64) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let fields = surang.http.Fields.new()
+    let request = surang.http.parse_request(head, mut fields) catch { surang.http.Refused { .. } => return plain(400, "this is not an HTTP request") }
+    let host = request.host.of(head)
+    if !is_local(host) { return plain(403, "open this page as localhost or 127.0.0.1") }
+    let target = std.text.from_utf8_lossy(request.target.of(head))
+    let reads = request.method.of(head).eq(b"GET")
+    if !reads {
+        let origin: [u8] = fields.find(head, "origin") ?? b""
+        if !is_same_origin(origin, host) { return plain(403, "this request came from another site") }
+    }
+    if reads && target == "/" { return Answer { status: 200, kind: "text/html; charset=utf-8", body: PAGE.clone() } }
+    if reads && target == "/exchanges" { return json(200, b.listing()) }
+    if target.starts_with("/exchanges/") {
+        let rest: str = target[11..].clone()
+        let again = rest.ends_with("/replay")
+        let digits: str = if again { rest[..rest.len() - 7].clone() } else { rest }
+        let found = place_of(b, std.num.parse_u64(digits) ?? 0)
+        let .Some(i) = found else { return plain(404, "this request is no longer kept") }
+        if again && reads { return plain(405, "replay needs POST") }
+        if again { return b.replay(mut net, i, homes, now) }
+        if reads { return json(200, std.json.encode(b.detail(i))) }
+    }
+    plain(404, "there is no such page")
+}
+
+priv fn can_replay(e: Exchange) -> bool { e.request.ended && e.request.size == e.request.body.len() }
+
+priv fn Inspector.replay(mut b: Inspector, mut net: surang.net.Loop, i: u64, homes: [Vec<std.sys.SocketAddr>], now: u64) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let tunnel = b.ring[i].tunnel
+    if !can_replay(b.ring[i]) { return plain(409, "its body was too large to keep, so it cannot be sent again") }
+    if b.guests.len() >= MAX_GUESTS { return plain(503, "too many replays at once") }
+    for attempt in 0..homes[tunnel].len() {
+        let dialed = try net.dial(homes[tunnel][attempt], false, std.sys.Clock.wall())
+        let .Ok(s) = dialed else { continue }
+        let message = b.ring[i].request.head.clone()
+        message.push_bytes(b.ring[i].request.body)
+        let tap = b.tap(tunnel, b.ring[i].id)
+        b.asked(tap, message, now)
+        net.slots[s].tx = move message
+        net.touch(s)
+        b.guests.push(Guest { slot: s, since: now, answered: true, scan: surang.http.Scan.new(), replay: .Some(Replay { tap, tunnel, attempt, heard: false }) })
+        return json(202, "{\"id\":${b.newest}}")
+    }
+    plain(502, "the local service cannot be reached")
+}
+
+priv fn state_name(s: State) -> str {
+    match s {
+        .Waiting => "waiting"
+        .Answering => "answering"
+        .Done => "done"
+        .Cut => "cut"
+        .Upgraded => "upgraded"
+    }
+}
+
+priv fn clipped(text: str, most: u64) -> str { text[..text.floor_char_boundary(std.num.min(most, text.len()))].clone() }
+
+priv fn Inspector.row(b: Inspector, i: u64, most: u64) -> Row {
+    let e: view Exchange = b.ring[i]
+    Row {
+        id: e.id,
+        tunnel: b.names[e.tunnel].clone(),
+        method: clipped(e.method, 32),
+        path: clipped(e.path, most),
+        status: e.status,
+        state: state_name(e.state),
+        started_ms: e.started_ms,
+        took_us: e.took / 1000,
+        replay_of: e.replay_of,
+    }
+}
+
+priv fn Inspector.listing(b: Inspector) -> str {
+    let rows: Vec<Row> = []
+    let id = b.newest
+    while id >= b.oldest && rows.len() < KEEP {
+        if place_of(b, id) is .Some(i) { rows.push(b.row(i, MAX_LISTED)) }
+        id -= 1
+    }
+    std.json.encode(Listing { version: b.version, rows })
+}
+
+priv fn is_secret(name: str) -> bool {
+    std.text.eq_ignore_ascii_case(name, "authorization") || std.text.eq_ignore_ascii_case(name, "cookie") || std.text.eq_ignore_ascii_case(name, "set-cookie")
+}
+
+priv fn headers_of(head: [u8], mut start: str) -> Vec<Header> {
+    let headers: Vec<Header> = []
+    let at: u64 = 0
+    while at < head.len() {
+        let from = at
+        let end = std.bytes.next_line(head, mut at)
+        if from == 0 {
+            start = std.text.from_utf8_lossy(head[from..end])
+        } else if end > from {
+            let colon = head.find_byte(from, end, ':')
+            let name = std.text.from_utf8_lossy(head[from..colon])
+            let value = std.text.from_utf8_lossy(std.bytes.trim_ascii(head[std.num.min(colon + 1, end)..end]))
+            headers.push(Header { secret: is_secret(name), name, value })
+        }
+    }
+    headers
+}
+
+priv fn unchunk(d: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let size: u64 = 0
+        while at < d.len() && std.enc.hex_nibble(d[at]) is .Some(n) && size <= MAX_BODY {
+            size = size * 16 + n.to_u64()
+            at += 1
+        }
+        let line = d.find_byte(at, d.len(), '\n')
+        if size == 0 || line == d.len() { break }
+        let from = line + 1
+        let to = std.num.min(from + size, d.len())
+        out.push_bytes(d[from..to])
+        at = std.num.min(to + 2, d.len())
+    }
+    out
+}
+
+priv fn is_text(d: [u8]) -> bool {
+    for c in d {
+        if (c < ' ' && c != '\n' && c != '\r' && c != '\t') || c == 127 { return false }
+    }
+    std.bytes.is_valid_utf8(d)
+}
+
+priv fn whole_characters(d: [u8]) -> [u8] from { d } {
+    for back in 0..std.num.min(4, d.len()) {
+        let i = d.len() - 1 - back
+        if d[i] < 128 { return d }
+        if d[i] >= 192 {
+            let need: u64 = if d[i] >= 240 { 4 } else if d[i] >= 224 { 3 } else { 2 }
+            return if back + 1 < need { d[..i] } else { d }
+        }
+    }
+    d
+}
+
+priv fn dump(d: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < d.len() {
+        let row = d[at..std.num.min(at + 16, d.len())]
+        out.push_byte('0')
+        out.push_byte(std.enc.hex_digit_lower(at >> 8 & 15))
+        out.push_byte(std.enc.hex_digit_lower(at >> 4 & 15))
+        out.push_str("0 ")
+        for i in 0..16u64 {
+            out.push_byte(' ')
+            if i < row.len() {
+                out.push_byte(std.enc.hex_digit_lower((row[i] >> 4).to_u64()))
+                out.push_byte(std.enc.hex_digit_lower((row[i] & 15).to_u64()))
+            } else {
+                out.push_str("  ")
+            }
+        }
+        out.push_str("  ")
+        for c in row { out.push_byte(if c >= ' ' && c < 127 { c } else { '.' }) }
+        out.push_byte('\n')
+        at += 16
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn part_of(s: Side) -> Part {
+    let start = ""
+    let headers = headers_of(s.head, mut start)
+    let whole = s.size == s.body.len()
+    let open = if s.chunked { unchunk(s.body) } else { s.body.clone() }
+    let shown = if whole { open.view_of() } else { whole_characters(open) }
+    let text = is_text(shown)
+    Part {
+        start,
+        headers,
+        text: if text { std.text.from_utf8_lossy(shown) } else { dump(shown[..std.num.min(shown.len(), MAX_DUMP)]) },
+        binary: !text,
+        size: if whole { open.len() } else { s.size },
+        kept: open.len(),
+        whole,
+    }
+}
+
+priv fn Inspector.detail(b: Inspector, i: u64) -> Detail {
+    Detail {
+        row: b.row(i, surang.http.MAX_HEAD),
+        request: part_of(b.ring[i].request),
+        response: part_of(b.ring[i].response),
+        replayable: can_replay(b.ring[i]),
+    }
+}
+
+priv const PAGE: str = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>surang inspect</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: light-dark(#f7f7f4, #16181a);
+  --panel: light-dark(#ffffff, #1c1f21);
+  --line: light-dark(#dcdcd4, #303437);
+  --ink: light-dark(#1d2022, #dfe2e0);
+  --soft: light-dark(#62686b, #969d9f);
+  --pick: light-dark(#e6ebe4, #283029);
+  --mark: light-dark(#2f6b46, #83c39b);
+  --good: light-dark(#2f6b46, #83c39b);
+  --warn: light-dark(#8a5a00, #dcb056);
+  --bad: light-dark(#a8322a, #ec8b80);
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body { margin: 0; height: 100vh; display: grid; grid-template-rows: auto 1fr; background: var(--paper); color: var(--ink); font: 13px/1.5 system-ui, sans-serif; }
+header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+h1 { font: 600 13px/1.5 var(--mono); margin: 0; }
+#live { color: var(--soft); margin-left: auto; }
+#live.lost { color: var(--bad); }
+input { font: 12px/1.5 var(--mono); width: 260px; max-width: 45vw; padding: 3px 8px; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 3px; }
+main { display: grid; grid-template-columns: minmax(340px, 5fr) 8fr; min-height: 0; }
+#list { overflow-y: auto; border-right: 1px solid var(--line); outline-offset: -2px; }
+.row { display: grid; grid-template-columns: 38px 58px 1fr auto; gap: 8px; padding: 4px 16px; border-bottom: 1px solid var(--line); font: 12px/1.6 var(--mono); cursor: default; }
+.row[aria-selected=true] { background: var(--pick); box-shadow: inset 3px 0 var(--mark); }
+.row .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .took, .method { color: var(--soft); }
+.good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); } .soft { color: var(--soft); }
+#detail { overflow-y: auto; padding: 14px 20px 40px; min-width: 0; }
+#title { font: 13px/1.6 var(--mono); overflow-wrap: anywhere; margin: 0 0 10px; }
+.bar { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; color: var(--soft); }
+button { font: inherit; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 2px 10px; cursor: pointer; }
+button:hover:enabled { border-color: var(--mark); }
+button:disabled { color: var(--soft); cursor: default; }
+:focus-visible { outline: 2px solid var(--mark); outline-offset: 1px; }
+section { margin-top: 18px; }
+h2 { font: 600 12px/1.5 system-ui, sans-serif; margin: 0 0 6px; padding-bottom: 4px; border-bottom: 1px solid var(--line); display: flex; justify-content: space-between; gap: 12px; }
+h2 span { font-weight: 400; color: var(--soft); }
+table { border-collapse: collapse; width: 100%; font: 12px/1.6 var(--mono); }
+th { text-align: left; font-weight: 400; color: var(--soft); vertical-align: top; padding: 0 16px 0 0; width: 1%; white-space: nowrap; }
+td { overflow-wrap: anywhere; padding: 0; }
+td button { font: 11px/1.4 system-ui, sans-serif; padding: 0 6px; }
+pre { font: 12px/1.55 var(--mono); margin: 10px 0 0; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 3px; max-height: 60vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre.dump { white-space: pre; }
+.empty { padding: 32px 16px; color: var(--soft); }
+kbd { font: 11px/1 var(--mono); border: 1px solid var(--line); border-radius: 3px; padding: 1px 4px; }
+@media (max-width: 800px) {
+  body { height: auto; } main { grid-template-columns: 1fr; } #list { max-height: 45vh; border-right: 0; border-bottom: 1px solid var(--line); }
+}
+</style>
+<header>
+  <h1>surang inspect</h1>
+  <input id="filter" type="search" placeholder="Filter by path, method or status" aria-label="Filter requests">
+  <span id="live" role="status">connecting</span>
+</header>
+<main>
+  <div id="list" role="listbox" tabindex="0" aria-label="Requests"></div>
+  <div id="detail" aria-live="off"></div>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const list = byId("list"), detail = byId("detail"), filter = byId("filter"), live = byId("live");
+let rows = [], picked = 0, version = 0, shown = "", revealed = new Set();
+
+function make(tag, props, ...children) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+}
+const took = us => us >= 1e6 ? (us / 1e6).toFixed(2) + " s" : us >= 1e4 ? Math.round(us / 1e3) + " ms" : (us / 1e3).toFixed(1) + " ms";
+const size = n => n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" : n >= 1024 ? (n / 1024).toFixed(1) + " KB" : n + " B";
+const tone = r => r.state === "cut" || r.status >= 500 ? "bad" : r.status >= 400 ? "warn" : r.status ? "good" : "soft";
+const mark = r => r.status || (r.state === "cut" ? "cut" : "...");
+const visible = () => {
+  const words = filter.value.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter(r => { const t = `${r.method} ${r.path} ${mark(r)} ${r.tunnel}`.toLowerCase(); return words.every(w => t.includes(w)); });
+};
+
+function drawList() {
+  const some = visible();
+  list.replaceChildren(...some.map(r => {
+    const e = make("div", { className: "row", id: "r" + r.id, title: `${r.method} ${r.path}\n${r.tunnel}` },
+      make("span", { className: tone(r), textContent: mark(r) }),
+      make("span", { className: "method", textContent: r.method }),
+      make("span", { className: "path", textContent: r.path }),
+      make("span", { className: "took", textContent: (r.replay_of ? "replay  " : "") + (r.state === "done" || r.state === "cut" ? took(r.took_us) : r.state) }));
+    e.setAttribute("role", "option");
+    e.setAttribute("aria-selected", r.id === picked);
+    e.onclick = () => pick(r.id);
+    return e;
+  }));
+  if (!some.length) list.append(make("div", { className: "empty", textContent: rows.length ? "Nothing matches the filter." : "No requests yet. Open the tunnel's address and they appear here." }));
+  if (picked) list.setAttribute("aria-activedescendant", "r" + picked);
+}
+
+function headerRow(side, h, i) {
+  const key = `${picked}/${side}/${i}`, value = make("td");
+  if (h.secret && !revealed.has(key)) {
+    value.append(make("button", { textContent: "hidden, show", ariaLabel: `Show the value of ${h.name}`, onclick() { revealed.add(key); value.textContent = h.value; } }));
+  } else value.textContent = h.value;
+  return make("tr", {}, make("th", { scope: "row", textContent: h.name }), value);
+}
+
+function pretty(p) {
+  if (!p.whole || p.binary || !/^\s*[[{]/.test(p.text)) return p.text;
+  try { return JSON.stringify(JSON.parse(p.text), null, 2); } catch { return p.text; }
+}
+
+function drawPart(name, side, p) {
+  const note = p.whole ? size(p.size) : `first ${size(p.kept)} of ${size(p.size)}`;
+  const box = make("section", {}, make("h2", { textContent: name }, make("span", { textContent: p.size ? (p.binary ? "binary, " : "") + note : "no body" })));
+  box.append(make("table", {}, make("tbody", {}, ...p.headers.map((h, i) => headerRow(side, h, i)))));
+  if (p.kept) box.append(make("pre", { className: p.binary ? "dump" : "", tabIndex: 0, textContent: pretty(p) }));
+  return box;
+}
+
+async function drawDetail(force) {
+  if (!picked) {
+    detail.replaceChildren(make("p", { className: "soft" }, make("kbd", { textContent: "j" }), " ", make("kbd", { textContent: "k" }), " move, ", make("kbd", { textContent: "r" }), " replay, ", make("kbd", { textContent: "/" }), " filter"));
+    return;
+  }
+  const id = picked, answer = await fetch("/exchanges/" + id);
+  if (id !== picked) return;
+  if (!answer.ok) { detail.replaceChildren(make("p", { className: "soft", textContent: await answer.text() })); shown = ""; return; }
+  const text = await answer.text();
+  if (id !== picked || (text === shown && !force)) return;
+  shown = text;
+  const d = JSON.parse(text), r = d.row;
+  const said = make("span", { role: "status" });
+  const again = make("button", { textContent: "Replay", disabled: !d.replayable, title: d.replayable ? "Send this request to the local service again" : "The whole request was not kept" });
+  again.onclick = () => replay(id, said);
+  const parts = [make("h2", { id: "title" }), make("div", { className: "bar" }, again,
+    make("span", { className: tone(r), textContent: r.status ? `${d.response.start}` : r.state === "cut" ? "No answer from the local service" : "Waiting for the answer" }),
+    make("span", { textContent: took(r.took_us) }), make("span", { textContent: new Date(r.started_ms).toLocaleTimeString() }), make("span", { textContent: r.tunnel }),
+    ...(r.replay_of ? [make("span", { textContent: `replay of #${r.replay_of}` })] : []), said),
+    drawPart("Request", "q", d.request)];
+  parts[0].textContent = `${r.method} ${r.path}`;
+  if (r.status) parts.push(drawPart("Response", "a", d.response));
+  detail.replaceChildren(...parts);
+}
+
+async function replay(id, said) {
+  const answer = await fetch(`/exchanges/${id}/replay`, { method: "POST" });
+  if (!answer.ok) { said.textContent = await answer.text(); return; }
+  pick((await answer.json()).id);
+  refresh();
+}
+
+function pick(id) {
+  picked = id;
+  drawList();
+  byId("r" + id)?.scrollIntoView({ block: "nearest" });
+  drawDetail();
+}
+
+function step(by) {
+  const some = visible();
+  if (!some.length) return;
+  const at = some.findIndex(r => r.id === picked);
+  pick(some[at < 0 ? 0 : Math.min(some.length - 1, Math.max(0, at + by))].id);
+}
+
+async function refresh() {
+  try {
+    const got = await (await fetch("/exchanges")).json();
+    live.textContent = "live"; live.className = "";
+    if (got.version !== version) { version = got.version; rows = got.rows; drawList(); if (picked) drawDetail(); }
+  } catch { live.textContent = "surang stopped"; live.className = "lost"; }
+}
+
+filter.oninput = drawList;
+document.onkeydown = e => {
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.target === filter) { if (e.key === "Escape" || e.key === "Enter") list.focus(); return; }
+  if (e.key === "/") { e.preventDefault(); filter.focus(); }
+  else if (e.key === "j" || (e.key === "ArrowDown" && e.target === list)) { e.preventDefault(); step(1); }
+  else if (e.key === "k" || (e.key === "ArrowUp" && e.target === list)) { e.preventDefault(); step(-1); }
+  else if (e.key === "r") detail.querySelector(".bar button:enabled")?.click();
+};
+drawDetail();
+(async function loop() { if (!document.hidden) await refresh(); setTimeout(loop, 1000); })();
+document.onvisibilitychange = () => { if (!document.hidden) refresh(); };
+</script>
+</html>
+"##
