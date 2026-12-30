@@ -1,0 +1,58 @@
+[Unit]
+Description=surang relay
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+DynamicUser=yes
+LoadCredential=token:/etc/surang/token
+LoadCredential=cert.pem:@CERT_DIR@/fullchain.pem
+LoadCredential=key.pem:@CERT_DIR@/privkey.pem
+RuntimeDirectory=surang
+RuntimeDirectoryMode=0700
+UMask=0077
+ExecStartPre=/usr/bin/install -m 0600 ${CREDENTIALS_DIRECTORY}/token ${CREDENTIALS_DIRECTORY}/cert.pem ${CREDENTIALS_DIRECTORY}/key.pem ${RUNTIME_DIRECTORY}
+ExecStart=/usr/local/bin/surang relay --domain @DOMAIN@ --token-file ${RUNTIME_DIRECTORY}/token --cert ${RUNTIME_DIRECTORY}/cert.pem --key ${RUNTIME_DIRECTORY}/key.pem --link @LINK@ --http 127.0.0.1:@HTTP_PORT@ --behind-proxy --ports @PORTS@ --status 127.0.0.1:@STATUS_PORT@
+Restart=on-failure
+RestartSec=2
+
+CPUQuota=50%
+CPUWeight=20
+IOWeight=20
+MemoryMax=256M
+MemorySwapMax=0
+TasksMax=16
+LimitNOFILE=16384
+OOMScoreAdjust=500
+
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateIPC=yes
+PrivateTmp=yes
+PrivateUsers=yes
+ProcSubset=pid
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHome=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+ProtectSystem=strict
+RemoveIPC=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallErrorNumber=EPERM
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target
