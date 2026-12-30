@@ -6,29 +6,52 @@
 <title>surang: tunnels through a server you own</title>
 <meta name="description" content="Put a port on your machine on the internet through your own server. HTTP, TCP and UDP tunnels in one small open source program.">
 <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/familjen.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 </head>
 <body class="home">
-<div class="wrap">
+<div class="hero">
+  <picture><source media="(max-width: 900px)" srcset="assets/arches-small.webp" width="860" height="946"><img src="assets/arches.webp" width="2040" height="1196" alt="" fetchpriority="high"></picture>
+  <div class="wrap">
 <header class="top">
-  <a href="./"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/surang-dark.svg"><img src="assets/surang-light.svg" alt="surang" width="127" height="38"></picture></a>
+  <a href="./"><img src="assets/surang-dark.svg" alt="surang" width="127" height="38"></a>
   <a href="docs.html">Docs</a>
   <a href="https://github.com/disolaterX/surang">GitHub</a>
 </header>
-<main>
-<div class="hero">
-  <div>
-    <h1>Put a port on your machine on the internet</h1>
-    <p>Web, TCP and UDP tunnels through a server you own. One small program, free and open source.</p>
-    <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/install.sh | sh</pre></div>
-    <a href="docs.html">Read the docs</a>
+    <div class="pitch">
+      <h1>Your own tunnel to localhost</h1>
+      <p>Web, TCP and UDP tunnels through a server you own. One small program, free and open source.</p>
+      <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/install.sh | sh</pre></div>
+    </div>
   </div>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/inspector-dark.png"><img src="assets/inspector-light.png" width="1720" height="1200" alt="The inspector: a list of requests that came through a tunnel, with one payment webhook opened to show its headers and body"></picture>
 </div>
+
+<main class="wrap">
+<section>
+  <h2>What goes through it</h2>
+  <div class="tiles">
+    <div class="shot"><img src="assets/inspector.webp" width="1720" height="1200" loading="lazy" alt="The inspector: a list of requests that came through a tunnel, with one payment webhook opened to show its headers"></div>
+    <div class="card gold"><h3>Requests you can replay</h3><p>A local page shows what came in and what went out. Send a webhook again without asking the sender.</p></div>
+    <div class="card coral"><h3>Private tunnels</h3><p>A port that only people with the key can reach. It is never open to the internet.</p></div>
+    <div class="card ports">
+      <div><h3>Any port, TCP or UDP</h3><p>SSH, databases, game servers, voice. UDP packets keep their size, and each visitor gets their own socket.</p></div>
+      <ul>
+        <li><code>tcp 22</code><i></i><code>tunnel.example.com:20001</code><span>SSH</span></li>
+        <li><code>tcp 5432</code><i></i><code>tunnel.example.com:20003</code><span>Postgres</span></li>
+        <li><code>udp 9000</code><i></i><code>tunnel.example.com:20002</code><span>Game server</span></li>
+      </ul>
+    </div>
+  </div>
+  <div class="also">
+    <div><h3>HTTPS on every name</h3><p>WebSockets, streaming and large uploads work, and a password is one option away.</p></div>
+    <div><h3>Allow lists and speed limits</h3><p>Let only some addresses in, and cap the speed of a whole tunnel.</p></div>
+    <div><h3>Comes back by itself</h3><p>After a lost connection it reconnects and gets the same address again.</p></div>
+  </div>
+</section>
 
 <section>
   <h2>One command for each tunnel</h2>
-  <p class="soft">Your server hands out the public address and passes visitors on. Your machine only makes one connection out, so no router settings change.</p>
+  <p class="sub">Your server hands out the public address and passes visitors on. Your machine only makes one connection out, so no router settings change.</p>
   <table class="cmds"><tbody>
 <tr><td><code>surang http 3000 demo</code></td><td>https://demo.tunnel.example.com</td></tr>
 <tr><td><code>surang http 3000 demo --inspect 4040</code></td><td>See and replay every request</td></tr>
@@ -39,21 +62,29 @@
 </section>
 
 <section>
-  <h2>What it does</h2>
-  <dl class="does">
-    <div><dt>Web tunnels with HTTPS</dt><dd>A name for each tunnel. WebSockets, streaming and large uploads work, and a password is one option away.</dd></div>
-    <div><dt>TCP and UDP ports</dt><dd>SSH, databases, game servers, voice. UDP packets keep their size, and each visitor gets their own socket.</dd></div>
-    <div><dt>Private tunnels</dt><dd>A port that only people with the key can reach. It is never open to the internet.</dd></div>
-    <div><dt>Requests you can replay</dt><dd>A local page shows what came in and what went out. Send a webhook again without asking the sender.</dd></div>
-    <div><dt>Allow lists and speed limits</dt><dd>Let only some addresses in, and cap the speed of a whole tunnel.</dd></div>
-    <div><dt>Comes back by itself</dt><dd>After a lost connection it reconnects and gets the same address again.</dd></div>
-  </dl>
+  <h2>Small and quick</h2>
+  <p class="sub">Both ends on one machine. hemo does not encrypt, surang and frp do. ngrok is not here, because it only runs through its own servers.</p>
+  <div class="pair">
+    <div class="card"><h3>Requests a second, 64 connections</h3>
+    <table class="bars"><tbody>
+      <tr><th>surang</th><td><span style="width:100.0%">128,424</span></td></tr>
+      <tr><th>hemo</th><td><span style="width:70.9%">91,067</span></td></tr>
+      <tr><th>frp</th><td><span style="width:31.5%">40,438</span></td></tr>
+    </tbody></table></div>
+    <div class="card"><h3>Most memory used, server and client, in MB</h3>
+    <table class="bars"><tbody>
+      <tr><th>surang</th><td><span style="width:20.7%">18</span></td></tr>
+      <tr><th>hemo</th><td><span style="width:41.4%">36</span></td></tr>
+      <tr><th>frp</th><td><span style="width:100.0%">87</span></td></tr>
+    </tbody></table></div>
+  </div>
+  <p class="sub">On UDP, surang passed 228,847 packets a second and frp 45,133. hemo has no UDP. On one download with 60 ms of delay surang was slower, 52 MB/s against 60 for both. The program is 4 MB, hemo is 1 MB and frp is 35 MB. This was frp 0.73.0 and hemo 0.2.0. <a href="https://github.com/disolaterX/surang/blob/main/bench/run.py">Run the benchmark yourself</a>.</p>
 </section>
 
 <section>
   <h2>Compared with ngrok and frp</h2>
-  <p class="soft">ngrok's numbers are from its <a href="https://ngrok.com/pricing">pricing page</a> on 31 December 2026. Choose ngrok if you do not want to look after a server.</p>
-  <div class="scroll"><table>
+  <p class="sub">ngrok's numbers are from its <a href="https://ngrok.com/pricing">pricing page</a> on 31 December 2026. Choose ngrok if you do not want to look after a server.</p>
+  <div class="card scroll"><table class="compare">
     <thead><tr><th></th><th>surang</th><th>ngrok free</th><th>ngrok pay-as-you-go</th><th>frp</th></tr></thead>
     <tbody>
       <tr><th>Runs on</th><td>your server</td><td>their service</td><td>their service</td><td>your server</td></tr>
@@ -70,40 +101,27 @@
 </section>
 
 <section>
-  <h2>Small and quick</h2>
-  <p class="soft">Both ends on one machine. hemo does not encrypt, surang and frp do. ngrok is not here, because it only runs through its own servers.</p>
-  <div class="scroll"><table class="numbers">
-    <thead><tr><th></th><th>surang</th><th>frp 0.73.0</th><th>hemo 0.2.0</th></tr></thead>
-    <tbody>
-      <tr><th>Requests a second, 64 connections</th><td>128,424</td><td>40,438</td><td>91,067</td></tr>
-      <tr><th>UDP packets a second</th><td>228,847</td><td>45,133</td><td>no UDP</td></tr>
-      <tr><th>One download with 60 ms of delay</th><td>52 MB/s</td><td>60 MB/s</td><td>60 MB/s</td></tr>
-      <tr><th>Most memory used, server and client</th><td>18 MB</td><td>87 MB</td><td>36 MB</td></tr>
-      <tr><th>Program size</th><td>4 MB</td><td>35 MB</td><td>1 MB</td></tr>
-    </tbody>
-  </table></div>
-  <p><a href="https://github.com/disolaterX/surang/blob/main/bench/run.py">Run the benchmark yourself</a></p>
-</section>
-
-<section>
-  <h2>Put it on, take it off</h2>
-  <div class="setup">
-    <div><div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
+  <h2>Install it, or remove it</h2>
+  <div class="card setup">
+    <h3>Your machine</h3>
+    <p>Mac and Linux, without root. Run it again to update.</p>
+    <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/install.sh | sh</pre></div>
+    <p>To remove it. Your settings stay.</p>
+    <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh</pre></div>
+  </div>
+  <div class="card setup">
+    <h3>Your server</h3>
+    <p>Shows every change first. Leave out <code>--dry-run</code> to install behind the nginx that is there.</p>
+    <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
   sudo bash -s -- --domain tunnel.example.com --dry-run</pre></div>
-    <p class="say"><strong>On your server</strong>Shows every change first. Leave out <code>--dry-run</code> to install behind the nginx that is there.</p></div>
-    <div><div class="code"><pre>curl -fsSL https://surang.disolaterx.com/install.sh | sh</pre></div>
-    <p class="say"><strong>On your machine</strong>Mac and Linux, without root. Run it again to update.</p></div>
-    <div><div class="code"><pre>curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh</pre></div>
-    <p class="say"><strong>Off your machine</strong>Removes the program. Your settings go too if you ask.</p></div>
-    <div><div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
+    <p>To remove what the install added, and nothing else.</p>
+    <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
   sudo bash -s -- uninstall</pre></div>
-    <p class="say"><strong>Off your server</strong>Removes what the install added and nothing else.</p></div>
   </div>
 </section>
 </main>
 
-<footer>Early software that nobody has audited. Use it for development and demos first. MIT licence, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</footer>
-</div>
+<footer class="wrap">Early software that nobody has audited. Use it for development and demos first. MIT licence, written in <a href="https://github.com/anomalyco/blood">Blood</a>.</footer>
 <script src="copy.js"></script>
 </body>
 </html>
