@@ -30,15 +30,15 @@
 <section>
   <h2>What goes through it</h2>
   <div class="tiles">
-    <div class="shot"><img src="assets/inspector.webp" width="1720" height="1200" loading="lazy" alt="The inspector: a list of requests that came through a tunnel, with one payment webhook opened to show its headers and body"></div>
+    <div class="shot"><img src="assets/inspector.webp" width="1720" height="1200" loading="lazy" alt="The inspector: a list of requests that came through a tunnel, with one payment webhook opened to show its headers"></div>
     <div class="card gold"><h3>Requests you can replay</h3><p>A local page shows what came in and what went out. Send a webhook again without asking the sender.</p></div>
     <div class="card coral"><h3>Private tunnels</h3><p>A port that only people with the key can reach. It is never open to the internet.</p></div>
     <div class="card ports">
       <div><h3>Any port, TCP or UDP</h3><p>SSH, databases, game servers, voice. UDP packets keep their size, and each visitor gets their own socket.</p></div>
       <ul>
         <li><code>tcp 22</code><i></i><code>tunnel.example.com:20001</code><span>SSH</span></li>
-        <li><code>tcp 5432</code><i></i><code>tunnel.example.com:20002</code><span>Postgres</span></li>
-        <li><code>udp 9000</code><i></i><code>tunnel.example.com:20003</code><span>Game server</span></li>
+        <li><code>tcp 5432</code><i></i><code>tunnel.example.com:20003</code><span>Postgres</span></li>
+        <li><code>udp 9000</code><i></i><code>tunnel.example.com:20002</code><span>Game server</span></li>
       </ul>
     </div>
   </div>
@@ -65,13 +65,13 @@
   <h2>Small and quick</h2>
   <p class="sub">Both ends on one machine. hemo does not encrypt, surang and frp do. ngrok is not here, because it only runs through its own servers.</p>
   <div class="pair">
-    <div class="card"><h3>Requests a second</h3>
+    <div class="card"><h3>Requests a second, 64 connections</h3>
     <table class="bars"><tbody>
       <tr><th>surang</th><td><span style="width:100.0%">128,424</span></td></tr>
       <tr><th>hemo</th><td><span style="width:70.9%">91,067</span></td></tr>
       <tr><th>frp</th><td><span style="width:31.5%">40,438</span></td></tr>
     </tbody></table></div>
-    <div class="card"><h3>Most memory used, in MB</h3>
+    <div class="card"><h3>Most memory used, server and client, in MB</h3>
     <table class="bars"><tbody>
       <tr><th>surang</th><td><span style="width:20.7%">18</span></td></tr>
       <tr><th>hemo</th><td><span style="width:41.4%">36</span></td></tr>

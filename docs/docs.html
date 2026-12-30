@@ -144,10 +144,11 @@ limit = "5MB"</pre></div>
 <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh -s -- --all</pre></div>
 
 <h3>From your server</h3>
-<p>See what would go, then remove it:</p>
+<p>Look first. This prints what would go and removes nothing:</p>
 <div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
-  sudo bash -s -- uninstall --dry-run
-curl -fsSL https://surang.disolaterx.com/server.sh |
+  sudo bash -s -- uninstall --dry-run</pre></div>
+<p>Then remove it:</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
   sudo bash -s -- uninstall</pre></div>
 <p>It removes only what the install added, and stops if you changed one of those files.</p>
 <p class="note">Do this before you delete the certificate. nginx does not start with a site whose certificate is gone.</p>
