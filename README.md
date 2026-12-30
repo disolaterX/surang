@@ -12,6 +12,11 @@ $ surang http 3000 demo
 https://demo.tunnel.example.com -> localhost:3000
 ```
 
+<p align="center">
+  <a href="https://surang.disolaterx.com/#film"><img src="docs/assets/film.webp" alt="A three-unit server on a gold background, with the words: Through your own server" width="720"></a>
+  <br><a href="https://surang.disolaterx.com/#film">Watch the film, 32 seconds</a>
+</p>
+
 *Surang* (सुरंग) is Hindi for tunnel. It is one small program for both ends: run `surang relay` on a server, and
 `surang http`, `tcp` or `udp` next to whatever you want to show. No account, no third party, no limits but your own.
 

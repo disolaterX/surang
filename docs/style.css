@@ -53,6 +53,7 @@ h1 { font-size: clamp(44px, 6.3vw, 84px); line-height: .95; letter-spacing: -.05
 .tiles h3 { font-size: 29px; line-height: 1.15; }
 .shot { grid-column: 1 / -1; aspect-ratio: 1720 / 658; overflow: hidden; border-radius: 20px; border: 1px solid #2a5a56; }
 .shot img { width: 100%; height: auto; display: block; }
+.film { display: block; width: 100%; height: auto; margin-top: 34px; border-radius: 20px; background: var(--card); }
 .gold { background: var(--gold); color: var(--on-gold); }
 .gold p { color: #5a4106; }
 .coral { background: #ff7a59; color: #2b0b03; }
