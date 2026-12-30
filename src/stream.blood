@@ -1,6 +1,7 @@
 namespace surang.relay
 
 const UDP_IDLE: u64 = 60 * SECOND
+const UDP_UNANSWERED: u64 = 10 * SECOND
 const POOL_IDLE: u64 = 3 * SECOND
 const DOWN_TIME: u64 = 10 * SECOND
 
@@ -26,6 +27,7 @@ priv struct Stream {
     upgraded: bool = false
     blocked: bool = false
     paced: bool = false
+    answered: bool = false
     at: u64 = 0
 }
 
@@ -237,6 +239,7 @@ priv fn greet_raw(mut l: surang.net.Loop, mut r: Relay, p: u64, v: u64) needs { 
     let s: Option<u64> = if !welcome(r, t, ip) || full(r, t) { .None } else { open_stream(mut l, mut r, t, .Raw(v), ip_text(ip)) }
     if s is .Some(s) {
         r.places[p].total += 1
+        l.watch_life(v)
         cast(mut r, v, .Raw(s))
     } else {
         l.close(v)
@@ -314,13 +317,14 @@ priv fn on_packet(l: surang.net.Loop, mut r: Relay, s: u64, body: [u8]) needs { 
     let t = r.streams[s].tunnel
     let door = r.places[r.tunnels[t].place].door ?? return
     if r.tunnels[t].pace.allow(r.now) == 0 { return }
+    r.streams[s].answered = true
     if l.send(door, .Some(to.addr), body) { count(mut r, s, false, body.len()) }
 }
 
 priv fn sweep_stream(mut l: surang.net.Loop, mut r: Relay, s: u64) {
     let quiet = r.now - r.streams[s].at
     match r.streams[s].mate {
-        .Caller(_) => if quiet >= UDP_IDLE { reset(mut l, mut r, s, .Cancelled) }
+        .Caller(_) => if quiet >= (if r.streams[s].answered { UDP_IDLE } else { UDP_UNANSWERED }) { reset(mut l, mut r, s, .Cancelled) }
         .Nobody => if quiet >= POOL_IDLE { reset(mut l, mut r, s, .Cancelled) }
         .Raw(v) => if quiet >= SWEEP { l.rest(v) }
         .Web(_) | .Stream(_) => {}

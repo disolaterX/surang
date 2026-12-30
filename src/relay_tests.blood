@@ -90,6 +90,19 @@ test "garbage closes only the link that sent it" {
     }
 }
 
+test "a stranger who sends anything but a login leaves at once" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let early = dial_at(mut b, b.near.port(0), true)?
+            await_bytes(mut b, early, 40)?
+            b.far.slots[early].tx.push_bytes(b"\x0c\x00\xff\xe3\x00\x00\x00\x02")
+            await_gone(mut b, early)?
+            steps(mut b, 3)?
+            assert b.relay.joining == 0 && b.relay.later.is_empty()
+        } }?
+    }
+}
+
 test "a frame from the wrong side or for a stream that never was closes the link" {
     provide { Lab } {
         with_rig(as_is) { mut b => try {
@@ -156,16 +169,20 @@ test "those who do not log in are few and leave after ten seconds" {
     provide { Lab } {
         with_rig(as_is) { mut b => try {
             let crowd: Vec<u64> = []
-            for _ in 0..60 { crowd.push(dial_at(mut b, b.near.port(0), false)?) }
-            while b.relay.joining < 60 { step(mut b)? }
-            b.relay.joining += MAX_JOINING - 60
+            for _ in 0..MAX_JOINING_EACH { crowd.push(dial_at(mut b, b.near.port(0), false)?) }
+            while b.relay.joining < MAX_JOINING_EACH { step(mut b)? }
+            let good = join(mut b, SESSION)?
+            steps(mut b, 5)?
+            assert crowd.filter({ i => gone(b, i) }).len() == 1 && !gone(b, good.slot)
+            let missing = MAX_JOINING - b.relay.joining
+            b.relay.joining += missing
             let extra = dial_at(mut b, b.near.port(0), false)?
-            await_gone(mut b, extra)?
-            b.relay.joining -= MAX_JOINING - 60
-            assert !gone(b, crowd[0])
+            steps(mut b, 5)?
+            b.relay.joining -= missing
+            assert crowd.filter({ i => gone(b, i) }).len() == 2 && !gone(b, extra)
             later(mut b, 11)?
             for i in crowd { await_gone(mut b, i)? }
-            assert b.relay.joining == 0 && live_links(b) == 0
+            assert b.relay.joining == 0 && live_links(b) == 1
         } }?
     }
 }
@@ -257,21 +274,7 @@ test "a visitor that does not read holds up nobody else" {
             let first = await_open(mut b, mut g)?
             let quick = dial_at(mut b, port, false)?
             let second = await_open(mut b, mut g)?
-            let block = "x".repeat(32000)
-            let budget: u64 = 65536
-            let sent: u64 = 0
-            for _ in 0..400 {
-                collect(mut b, mut g)?
-                for f in g.frames { if f.tag == .Credit && f.id == first { budget += std.bytes.load_u32_be(f.body, 0).to_u64() } }
-                g.frames.retain { f => f.tag != .Credit || f.id != first }
-                while budget >= block.len() {
-                    answer(mut b, g, first, block)
-                    budget -= block.len()
-                    sent += block.len()
-                }
-                step(mut b)?
-            }
-            let stuck = sent
+            let stuck = overfill(mut b, mut g, first, 65536)?
             steps(mut b, 50)?
             assert !has_credit(mut b, mut g, first)? && b.near.slots.len() > 0
             answer(mut b, g, second, "quick answer")
@@ -375,6 +378,25 @@ test "a udp tunnel serves at most 1024 visitors" {
                 if n % 100 == 0 { step(mut b)? }
             }
             assert live_streams(b) == MAX_CALLERS && b.relay.places[0].callers.len() == MAX_CALLERS
+        } }?
+    }
+}
+
+test "a udp visitor nobody answered is forgotten after ten seconds" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Udp, ""))?)?
+            let answered = caller_at(mut b, port)?
+            let _ = b.far.send(answered, .None, b"hello")
+            let first = await_frame(mut b, mut g, .Packet)?
+            let _ = surang.wire.push_packet(mut b.far.slots[g.slot].tx, first.id, b"yes")
+            assert await_packet(mut b, answered)? == "yes"
+            let ignored = caller_at(mut b, port)?
+            let _ = b.far.send(ignored, .None, b"hello")
+            let second = await_frame(mut b, mut g, .Packet)?
+            later(mut b, 11)?
+            assert await_frame(mut b, mut g, .Reset)?.id == second.id && live_streams(b) == 1
         } }?
     }
 }

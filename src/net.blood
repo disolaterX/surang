@@ -6,6 +6,10 @@ const COMPACT_AT: u64 = 262144
 const KEEP_CAPACITY: u64 = 16384
 const PACKET_BUFFER: i32 = 2097152
 const PACKET_RETRIES: u64 = 16
+const SO_KEEPALIVE: i32 = if std.os.linux() { 9 } else { 8 }
+const TCP_KEEPIDLE: i32 = if std.os.linux() { 4 } else { 16 }
+const TCP_KEEPINTVL: i32 = if std.os.linux() { 5 } else { 257 }
+const TCP_KEEPCNT: i32 = if std.os.linux() { 6 } else { 258 }
 const SEED_IGNORED_BY_AWS_LC: [u8; 32] = [0; 32]
 pub const MAX_PACKET: u64 = 65507
 
@@ -50,6 +54,7 @@ pub struct Loop {
     priv vacant: Vec<u64>
     priv events: Vec<std.sys.PollEvent>
     priv queue: std.VecDeque<u64>
+    priv starved: Vec<u64>
 }
 
 @derive(Show)
@@ -76,6 +81,7 @@ pub fn Loop.open() -> Loop needs { std.sys.Poll } fails { std.sys.IoError } {
         vacant: [],
         events: [],
         queue: std.VecDeque.new(),
+        starved: [],
     }
 }
 
@@ -177,7 +183,11 @@ pub fn Loop.accept(mut l: Loop, door: u64, secure: bool) -> Option<u64> needs { 
             .Ok(raw) => if admit(mut l, raw, secure) is .Some(i) { return .Some(i) }
             .Err(e) => match e.kind {
                 .Other(code) if code == std.os.ECONNABORTED => {}
-                _ => { l.slots[door].can_read = false }
+                .WouldBlock => { l.slots[door].can_read = false }
+                _ => {
+                    l.slots[door].can_read = false
+                    l.starved.push(door)
+                }
             }
         }
     }
@@ -227,6 +237,26 @@ pub fn Loop.dial(mut l: Loop, addr: std.sys.SocketAddr, secure: bool, now: std.t
 priv fn widen(fd: std.os.Fd) needs { std.os.Libc } {
     std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, PACKET_BUFFER) ?? ()
     std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, PACKET_BUFFER) ?? ()
+}
+
+/// Offers again every door where `accept` failed for lack of something, such as open files.
+pub fn Loop.reopen_doors(mut l: Loop) {
+    let doors = std.mem.take(mut l.starved)
+    for i in doors {
+        if l.slots[i].fd < 0 { continue }
+        l.slots[i].can_read = true
+        l.touch(i)
+    }
+}
+
+/// Has the system notice within about two minutes that the other side of slot `i` is gone.
+pub fn Loop.watch_life(l: Loop, i: u64) needs { std.os.Libc } {
+    let fd = std.os.from_raw(l.slots[i].fd)
+    std.os.set_option(fd, std.os.SOL_SOCKET, SO_KEEPALIVE, 1) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_KEEPIDLE, 60) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_KEEPINTVL, 15) ?? ()
+    std.os.set_option(fd, std.os.IPPROTO_TCP, TCP_KEEPCNT, 4) ?? ()
+    let _ = std.os.into_raw(move fd)
 }
 
 /// A datagram socket bound to `addr`; it hears from anyone.

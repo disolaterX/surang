@@ -212,6 +212,9 @@ pub fn next(input: [u8]) -> Option<Head> fails { BadFrame } {
     .Some(Head { tag, id, len })
 }
 
+/// Whether `input` can still become a `Login` frame.
+pub fn may_be_login(input: [u8]) -> bool { input.is_empty() || input[0] == tag_byte(.Login) }
+
 priv fn json<T: std.Json>(body: [u8]) -> T fails { BadFrame } {
     std.json.decode_bytes<T>(body) catch { _ => fail BadFrame {} }
 }

@@ -203,6 +203,28 @@ test "a replay reaches the service through its second address and is listed" {
     }
 }
 
+test "a replay whose answer never pauses leaves room for other work" {
+    provide { Lab } {
+        with_page() { mut p, mut net =>
+            let service = (try net.listen(std.sys.SocketAddr.localhost(0))).ok() ?? 0
+            let homes: Vec<Vec<std.sys.SocketAddr>> = [[std.sys.SocketAddr.localhost(net.port(service))]]
+            talk(mut p, p.watch(0), "GET /x HTTP/1.1\r\nHost: x\r\n\r\n", b"HTTP/1.1 204 No Content\r\n\r\n", 1000)
+            let _ = fetch(mut p, mut net, homes, "POST /exchanges/1/replay HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n\r\n")
+            let s: Option<u64> = .None
+            for _ in 0..100 {
+                pump(mut p, mut net, homes, s ?? std.u64.MAX)
+                if s is .None { s = net.accept(service, false) }
+                if s is .Some(i) && net.slots[i].tx.is_empty() { net.slots[i].tx.push_bytes(std.bytes.of_str("HTTP/1.1 200 OK\r\n\r\n${"x".repeat(400_000)}")) }
+                if s is .Some(i) { let _ = net.flush(i) }
+                if p.later.len() > 0 { break }
+            }
+            let replay = p.later[0]
+            assert net.has_more(replay)
+            while net.next() is .Some(slot) { assert slot != replay }
+        }?
+    }
+}
+
 test "visitors and replays that stall are closed" {
     provide { Lab } {
         with_page() { mut p, mut net =>

@@ -95,6 +95,7 @@ pub struct Inspector {
     priv taps: Vec<Tap> = []
     priv vacant: Vec<u64> = []
     priv guests: Vec<Guest> = []
+    pub later: Vec<u64> = []
     priv fields: surang.http.Fields
 }
 
@@ -433,7 +434,7 @@ priv fn Inspector.replaying(mut b: Inspector, mut net: surang.net.Loop, g: u64, 
     b.answered(replay.tap, net.slots[s].rx, now)
     net.slots[s].rx.clear()
     let _ = net.flush(s)
-    if net.has_more(s) { net.touch(s) }
+    if net.has_more(s) { b.later.push(s) }
     net.slots[s].ended || net.slots[s].broken || b.taps[replay.tap].blind || b.taps[replay.tap].waiting.is_empty()
 }
 

@@ -4,7 +4,7 @@ const SECOND: u64 = 1_000_000_000
 const SWEEP: u64 = 500_000_000
 const CERT_CHECK: u64 = 60 * SECOND
 const RESERVED: u64 = 120 * SECOND
-const VISITOR_READ: u64 = 131072
+const VISITOR_READ: u64 = 32768
 const ACCEPTS: u64 = 64
 const PACKETS: u64 = 256
 const PACKET_LIMIT: u64 = 1_048_576
@@ -325,6 +325,7 @@ priv fn resume_tunnel(mut l: surang.net.Loop, mut r: Relay, t: u64) needs { std.
 }
 
 priv fn sweep(mut l: surang.net.Loop, mut r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc, tls.Tls } {
+    l.reopen_doors()
     for k in 0..r.links.len() { if r.links[k].live { sweep_link(mut l, mut r, k) } }
     for w in 0..r.webs.len() { if r.webs[w].live { sweep_web(mut l, mut r, w) } }
     for s in 0..r.streams.len() { if r.streams[s].live { sweep_stream(mut l, mut r, s) } }

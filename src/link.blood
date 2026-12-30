@@ -8,6 +8,7 @@ const LOGIN_READ: u64 = 32768
 const LINK_READ: u64 = 262144
 const LINK_STUCK: u64 = 8_388_608
 const MAX_JOINING: u64 = 256
+const MAX_JOINING_EACH: u64 = 64
 const MAX_LINKS: u64 = 1024
 
 @derive(Copy, Eq)
@@ -47,15 +48,34 @@ priv fn blank_link(r: Relay) -> Link {
 }
 
 priv fn greet_link(mut l: surang.net.Loop, mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
-    if r.joining >= MAX_JOINING {
-        l.close(i)
-        return
-    }
+    let ip = l.peer(i)
+    make_room(mut l, mut r, ip)
+    l.watch_life(i)
     r.joining += 1
-    let fresh = Link { live: true, slot: i, ip: l.peer(i), since: r.now, ..blank_link(r) }
+    let fresh = Link { live: true, slot: i, ip, since: r.now, ..blank_link(r) }
     let k = r.free_links.try_pop() ?? r.links.len()
     if k == r.links.len() { r.links.push(move fresh) } else { r.links[k] = move fresh }
     cast(mut r, i, .Link(k))
+}
+
+priv fn make_room(mut l: surang.net.Loop, mut r: Relay, ip: Option<std.sys.IpAddr>) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let alike: u64 = 0
+    let oldest: Option<u64> = .None
+    let oldest_alike: Option<u64> = .None
+    for k in 0..r.links.len() {
+        if !r.links[k].live || (r.links[k].stage != .Shaking && r.links[k].stage != .Joining) { continue }
+        if older(r, k, oldest) { oldest = .Some(k) }
+        if r.links[k].ip != ip { continue }
+        alike += 1
+        if older(r, k, oldest_alike) { oldest_alike = .Some(k) }
+    }
+    let leaves = if alike >= MAX_JOINING_EACH { oldest_alike } else if r.joining >= MAX_JOINING { oldest } else { Option<u64>.None }
+    if leaves is .Some(k) { drop_link(mut l, mut r, k, "") }
+}
+
+priv fn older(r: Relay, k: u64, than: Option<u64>) -> bool {
+    let .Some(other) = than else { return true }
+    r.links[k].since < r.links[other].since
 }
 
 priv fn link_event(mut l: surang.net.Loop, mut r: Relay, k: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, tls.Tls } {
@@ -101,6 +121,7 @@ priv fn challenge(mut l: surang.net.Loop, mut r: Relay, k: u64) -> bool needs { 
 }
 
 priv fn read_frames(mut l: surang.net.Loop, mut r: Relay, k: u64, input: [u8], mut at: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    if r.links[k].stage == .Joining && !surang.wire.may_be_login(input) { fail surang.wire.BadFrame {} }
     while r.links[k].stage != .Leaving && surang.wire.next(input[at..])? is .Some(head) {
         let body = input[at + surang.wire.HEAD..at + head.size()]
         at += head.size()

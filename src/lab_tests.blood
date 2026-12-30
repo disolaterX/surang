@@ -293,3 +293,22 @@ fn live_streams(b: Rig) -> u64 { b.relay.streams.len() - b.relay.free_streams.le
 fn live_links(b: Rig) -> u64 { b.relay.links.len() - b.relay.free_links.len() }
 
 fn as_is(mut _o: Options) {}
+
+/// Answers a visitor who does not read until the relay gives no more credit; `credit` is what is left now.
+fn overfill(mut b: Rig, mut g: Guest, id: u32, credit: u64) -> u64 needs { Lab } fails { Lost } {
+    let block = "x".repeat(16000)
+    let budget = credit
+    let sent: u64 = 0
+    for _ in 0..400 {
+        collect(mut b, mut g)?
+        for f in g.frames { if f.tag == .Credit && f.id == id { budget += std.bytes.load_u32_be(f.body, 0).to_u64() } }
+        g.frames.retain { f => f.tag != .Credit || f.id != id }
+        while budget >= block.len() {
+            answer(mut b, g, id, block)
+            budget -= block.len()
+            sent += block.len()
+        }
+        step(mut b)?
+    }
+    sent
+}

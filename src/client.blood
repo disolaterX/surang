@@ -254,6 +254,7 @@ pub fn Client.turn(mut c: Client, max_ns: u64) needs { Machine, std.os.Libc, tls
     c.notice_sleep(now)
     if c.stage is .Apart && now >= c.retry_at { c.reconnect(now) }
     if now >= c.sweep_at {
+        c.net.reopen_doors()
         c.sweep_at = now + SECOND
         sweep(mut c, now)
     }
@@ -275,6 +276,8 @@ priv fn Client.show(mut c: Client, slot: u64, now: u64) needs { Machine, tls.Tls
     let page = std.mem.replace(mut c.inspector, .None)
     if move page is .Some(p) {
         p.turn(mut c.net, slot, c.homes, now)
+        c.again.append_copy(p.later)
+        p.later.clear()
         c.inspector = .Some(move p)
     }
 }

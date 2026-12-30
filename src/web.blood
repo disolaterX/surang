@@ -5,6 +5,7 @@ const HEAD_TIME: u64 = 15 * SECOND
 const IDLE_TIME: u64 = 75 * SECOND
 const ANSWER_TIME: u64 = 60 * SECOND
 const LEFT_TIME: u64 = 15 * SECOND
+const STUCK_TIME: u64 = 60 * SECOND
 
 @derive(Copy, Eq)
 priv enum Phase {
@@ -60,6 +61,7 @@ priv fn greet_web(mut l: surang.net.Loop, mut r: Relay, v: u64, secure: bool, st
         l.close(v)
         return
     }
+    l.watch_life(v)
     let fresh = Web { live: true, slot: v, secure, status, ip: l.peer(v), deadline: r.now + LOGIN_TIME, ..blank_web() }
     let w = r.free_webs.try_pop() ?? r.webs.len()
     if w == r.webs.len() { r.webs.push(move fresh) } else { r.webs[w] = move fresh }
@@ -84,7 +86,7 @@ priv fn leave(mut l: surang.net.Loop, mut r: Relay, w: u64) {
     }
     let v = r.webs[w].slot
     r.webs[w].phase = .Leaving
-    r.webs[w].deadline = r.now + LINGER
+    r.webs[w].at = r.now
     l.slots[v].rx.clear()
     l.slots[v].finishing = true
     mark(mut r, v)
@@ -185,7 +187,7 @@ priv fn judge(mut r: Relay, w: u64, input: [u8], ended: bool) -> Verdict fails {
     let address = ip_text(who)
     r.webs[w].up.clear()
     surang.http.rewrite_request(d, r.fields, request, r.tunnels[t].spec.host, mut r.webs[w].up, { name =>
-        (guarded && same(name, "authorization")) || if proxied { same(name, "x-forwarded-proto") || same(name, "x-forwarded-host") } else { surang.http.is_forwarding(name) }
+        (guarded && same(name, "authorization")) || (surang.http.is_forwarding(name) && !(proxied && same(name, "x-forwarded-for")))
     }, { mut out =>
         if !chained { surang.http.push_field(mut out, "X-Forwarded-For", address) }
         surang.http.push_field(mut out, "X-Forwarded-Proto", scheme)
@@ -440,7 +442,8 @@ priv fn sweep_web(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.
     let late = r.now >= r.webs[w].deadline
     let quiet = r.now - r.webs[w].at
     match r.webs[w].phase {
-        .Shaking | .Idle | .Leaving => if late { drop_web(mut l, mut r, w) } else { l.rest(v) }
+        .Shaking | .Idle => if late { drop_web(mut l, mut r, w) } else { l.rest(v) }
+        .Leaving => if quiet >= (if l.backlog(v) == 0 { LINGER } else { STUCK_TIME }) { drop_web(mut l, mut r, w) } else { l.rest(v) }
         .Head => if late {
             if l.slots[v].rx.is_empty() { drop_web(mut l, mut r, w) } else { page(mut l, mut r, w, 408, "The request took too long to arrive.") }
         }
@@ -450,7 +453,7 @@ priv fn sweep_web(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.
             } else {
                 page(mut l, mut r, w, 408, "The request took too long to arrive.")
             }
-        } else if l.slots[v].ended && quiet >= LEFT_TIME {
+        } else if (l.slots[v].ended && quiet >= LEFT_TIME) || (l.backlog(v) > 0 && quiet >= STUCK_TIME) {
             drop_web(mut l, mut r, w)
         } else if quiet >= SWEEP {
             l.rest(v)

@@ -257,6 +257,36 @@ test "answers without a body, interim answers and answers that end with the conn
     }
 }
 
+test "a slow visitor gets all of an answer that ends with the connection, a stuck one is let go" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+            let head = "HTTP/1.1 200 OK\r\n\r\n"
+            for ends in [true, false] {
+                let v = visitor(mut b)?
+                say(mut b, v, get("/"))
+                let id = await_open(mut b, mut g)?
+                b.stalled.push(v)
+                answer(mut b, g, id, head)
+                let sent = overfill(mut b, mut g, id, 65536 - head.len())?
+                if ends { finish(mut b, g, id) }
+                pass_time(mut b, 40, [g.slot])?
+                assert b.relay.webs.len() - b.relay.free_webs.len() == 1
+                if ends {
+                    b.stalled.clear()
+                    await_gone(mut b, v)?
+                    assert b.far.slots[v].rx.len() == head.len() + sent
+                } else {
+                    pass_time(mut b, 30, [g.slot])?
+                }
+                later(mut b, 3)?
+                assert b.relay.webs.len() == b.relay.free_webs.len() && live_streams(b) == 0
+            }
+        } }?
+    }
+}
+
 test "an answer that is not HTTP, or comes too late, becomes an error page" {
     provide { Lab } {
         with_rig(as_is) { mut b => try {
@@ -389,11 +419,12 @@ test "behind a proxy the last forwarded address decides" {
             say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: 203.0.113.9, 198.51.100.7\r\n\r\n")
             await_text(mut b, v, "HTTP/1.1 403 ")?
             let v = visitor(mut b)?
-            say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2, 203.0.113.9\r\nX-Forwarded-Proto: gopher\r\n\r\n")
+            say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2, 203.0.113.9\r\nX-Forwarded-Proto: gopher\r\nX-Real-IP: 9.9.9.9\r\nForwarded: for=9.9.9.9\r\nX-Forwarded-Port: 99\r\n\r\n")
             let open = await_frame(mut b, mut g, .Open)?
             assert std.text.from_utf8_lossy(open.body).contains("203.0.113.9")
             let got = await_tail(mut b, mut g, open.id, "\r\n\r\n")?
             assert got.contains("X-Forwarded-For: 1.1.1.1, 2.2.2.2, 203.0.113.9\r\n") && got.contains("X-Forwarded-Proto: https\r\n") && !got.contains("gopher")
+            assert !got.contains("9.9.9.9") && !got.contains("X-Forwarded-Port")
         } }?
     }
 }
