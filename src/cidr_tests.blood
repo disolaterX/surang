@@ -1,0 +1,91 @@
+namespace surang.cidr
+
+priv fn ip(text: str) -> std.sys.IpAddr {
+    std.sys.IpAddr.parse(text) catch { std.Malformed { .. } => std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: 0 }) }
+}
+
+priv fn inside(block: str, address: str) -> bool {
+    let b = parse(block) catch { BadCidr {} => return false }
+    b.contains(ip(address))
+}
+
+priv fn refused(text: str) -> bool {
+    (try parse(text)).is_err()
+}
+
+test "a bare address matches only itself" {
+    assert inside("1.2.3.4", "1.2.3.4")
+    assert !inside("1.2.3.4", "1.2.3.5")
+    assert inside("2001:db8::1", "2001:db8::1")
+    assert !inside("2001:db8::1", "2001:db8::2")
+}
+
+test "a block matches its first and last address and not the neighbours" {
+    assert inside("1.2.3.0/24", "1.2.3.0")
+    assert inside("1.2.3.0/24", "1.2.3.255")
+    assert !inside("1.2.3.0/24", "1.2.2.255")
+    assert !inside("1.2.3.0/24", "1.2.4.0")
+    assert inside("10.0.0.128/25", "10.0.0.200")
+    assert !inside("10.0.0.128/25", "10.0.0.127")
+    assert inside("2001:db8::/32", "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff")
+    assert !inside("2001:db8::/32", "2001:db9::")
+    assert inside("2001:db8::/64", "2001:db8::ffff:0:0:1")
+    assert !inside("2001:db8::/64", "2001:db8:0:1::")
+    assert inside("2001:db8::8000:0:0:0/65", "2001:db8::ffff:0:0:1")
+    assert !inside("2001:db8::8000:0:0:0/65", "2001:db8::7fff:0:0:1")
+}
+
+test "host bits after the prefix are ignored" {
+    assert inside("1.2.3.77/24", "1.2.3.1")
+    assert inside("2001:db8::77/32", "2001:db8:1::")
+}
+
+test "a zero prefix matches its own family only" {
+    assert inside("0.0.0.0/0", "255.255.255.255")
+    assert !inside("0.0.0.0/0", "2001:db8::1")
+    assert inside("::/0", "2001:db8::1")
+    assert !inside("::/0", "1.2.3.4")
+}
+
+test "mapped addresses follow IPv4 rules" {
+    assert inside("1.2.3.0/24", "::ffff:1.2.3.9")
+    assert !inside("1.2.3.0/24", "::ffff:1.2.4.9")
+    assert inside("0.0.0.0/0", "::ffff:9.9.9.9")
+    assert !inside("::/0", "::ffff:9.9.9.9")
+    assert inside("::ffff:1.2.3.0/120", "1.2.3.9")
+    assert inside("::ffff:1.2.3.4", "1.2.3.4")
+}
+
+test "bad blocks are refused" {
+    let bad: Vec<str> = [
+        "", "/", "/8", "1.2.3", "1.2.3.4/", "1.2.3.4/33", "1.2.3.4/-1", "1.2.3.4/+8", "1.2.3.4/08",
+        "1.2.3.4/8/8", "1.2.3.4 ", " 1.2.3.4", "1.2.3.256", "::/129", "::/1280", "::/999999999999999999999",
+        "example.com", "1.2.3.4/a", "2001:db8::/3é",
+    ]
+    for text in bad {
+        assert refused(text)
+    }
+    assert (try parse_all(["1.2.3.4", "nope"])).is_err()
+}
+
+test "an empty list allows everyone, any other list only its blocks" {
+    assert allows([], ip("9.9.9.9"))
+    let blocks = parse_all(["10.0.0.0/8", "2001:db8::/32"])?
+    assert allows(blocks, ip("10.9.9.9"))
+    assert allows(blocks, ip("2001:db8::5"))
+    assert allows(blocks, ip("::ffff:10.1.1.1"))
+    assert !allows(blocks, ip("11.0.0.1"))
+}
+
+test "any IPv4 prefix agrees with plain arithmetic, and random text never traps" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let base = t.draw<u32>()
+        let other = if t.bool() { t.draw<u32>() } else { base ^ (1u32 << t.pick(32).to_u32()) }
+        let bits = t.uint_span(0, 32)
+        let text = std.sys.IpAddr.V4(std.sys.Ipv4Addr { addr: base }).text()
+        let want = bits == 0 || ((base ^ other).to_u64() >> (32 - bits)) == 0
+        let _ = (try parse(t.ascii(24))).is_ok()
+        let b = parse("$text/$bits") catch { BadCidr {} => return false }
+        b.contains(.V4(std.sys.Ipv4Addr { addr: other })) == want
+    }
+}

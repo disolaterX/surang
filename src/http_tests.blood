@@ -1,0 +1,635 @@
+namespace surang.http
+
+priv fn request_of(head: str) -> Result<Request, Refused> {
+    let fields = Fields.new()
+    try parse_request(head, mut fields)
+}
+
+priv fn request_status(head: str) -> u16 {
+    match request_of(head) {
+        .Ok(_) => 0
+        .Err(refused) => refused.status
+    }
+}
+
+priv fn plain_request() -> Request {
+    let empty = Range { from: 0, to: 0 }
+    Request {
+        method: empty,
+        target: empty,
+        host: empty,
+        version: .Http11,
+        framing: .Empty,
+        keep_alive: true,
+        upgrade: false,
+        is_head: false,
+        options: false,
+        names_fields: false,
+    }
+}
+
+priv fn answer_of(head: str, request: Request) -> Result<Response, Refused> {
+    let fields = Fields.new()
+    try parse_response(head, request, mut fields)
+}
+
+priv fn answer_status(head: str) -> u16 {
+    match answer_of(head, plain_request()) {
+        .Ok(_) => 0
+        .Err(refused) => refused.status
+    }
+}
+
+priv fn text(d: [u8]) -> str {
+    std.text.from_utf8_lossy(d)
+}
+
+priv fn rewritten(head: str, host: str) -> str {
+    let fields = Fields.new()
+    let out = std.bytes.Bytes.new()
+    let result = try parse_request(head, mut fields)
+    let .Ok(request) = result else { return "refused" }
+    rewrite_request(head, fields, request, host, mut out, is_forwarding) { mut o =>
+        push_field(mut o, "X-Forwarded-For", "192.0.2.1")
+    }
+    text(out)
+}
+
+priv fn whole_scan(d: [u8]) -> Result<Option<u64>, Refused> {
+    let scan = Scan.new()
+    try scan.find_end(d)
+}
+
+test "a plain request" {
+    let head = "GET /a?b=1 HTTP/1.1\r\nHost: Demo.example.com:8080\r\nAccept:  text/html \t\r\nEmpty:\r\n\r\n"
+    let fields = Fields.new()
+    let r = parse_request(head, mut fields)?
+    assert text(r.method.of(head)) == "GET"
+    assert text(r.target.of(head)) == "/a?b=1"
+    assert text(r.host.of(head)) == "Demo.example.com:8080"
+    assert r.version == .Http11 && r.framing == .Empty
+    assert r.keep_alive && !r.upgrade && !r.is_head
+    assert fields.len() == 3
+    assert text(fields.name(head, 1)) == "Accept" && text(fields.value(head, 1)) == "text/html"
+    let .Some(accept) = fields.find(head, "aCCept") else { fail NotFound {} }
+    assert text(accept) == "text/html"
+    let .Some(empty) = fields.find(head, "empty") else { fail NotFound {} }
+    assert empty.len() == 0
+    assert fields.find(head, "accep").is_none()
+}
+
+test "a reused field table holds only the last head" {
+    let fields = Fields.new()
+    let first = "GET / HTTP/1.1\r\nHost: a\r\nCookie: secret\r\n\r\n"
+    let second = "GET / HTTP/1.1\r\nHost: b\r\n\r\n"
+    parse_request(first, mut fields)?
+    parse_request(second, mut fields)?
+    assert fields.len() == 1
+    assert fields.find(second, "cookie").is_none()
+}
+
+test "framing, keep-alive and HEAD of requests" {
+    let cases: Vec<(str, Framing, bool, bool)> = [
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12\r\n\r\n", .Length(12), true, false),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n", .Length(0), true, false),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 7\r\nContent-Length: 7\r\n\r\n", .Length(7), true, false),
+        ("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n", .Length(std.u64.MAX), true, false),
+        ("POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: Chunked\r\n\r\n", .Chunked, true, false),
+        ("HEAD / HTTP/1.1\r\nHost: a\r\nConnection: x, CLOSE\r\n\r\n", .Empty, false, true),
+        ("GET / HTTP/1.0\r\nHost: a\r\n\r\n", .Empty, false, false),
+        ("GET / HTTP/1.0\r\nHost: a\r\nConnection: Keep-Alive\r\n\r\n", .Empty, true, false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive\r\nConnection: close\r\n\r\n", .Empty, false, false),
+        ("head / HTTP/1.1\r\nHost: a\r\n\r\n", .Empty, true, false),
+    ]
+    for case in cases {
+        let .Ok(r) = request_of(case.0) else { fail NotFound {} }
+        assert r.framing == case.1
+        assert r.keep_alive == case.2
+        assert r.is_head == case.3
+    }
+}
+
+test "a whole URL names the host and keeps its path" {
+    let cases = [
+        ("GET http://real.example/a?b HTTP/1.1\r\nHost: other\r\n\r\n", "real.example", "/a?b", "GET /a?b HTTP/1.1"),
+        ("GET HTTPS://real.example:8443 HTTP/1.1\r\nHost: other\r\n\r\n", "real.example:8443", "", "GET / HTTP/1.1"),
+        ("GET http://real.example?q HTTP/1.1\r\nHost:\r\n\r\n", "real.example", "?q", "GET /?q HTTP/1.1"),
+        ("OPTIONS http://real.example HTTP/1.1\r\nHost: other\r\n\r\n", "real.example", "", "OPTIONS * HTTP/1.1"),
+        ("OPTIONS * HTTP/1.1\r\nHost: real.example\r\n\r\n", "real.example", "*", "OPTIONS * HTTP/1.1"),
+    ]
+    for case in cases {
+        let .Ok(r) = request_of(case.0) else { fail NotFound {} }
+        assert text(r.host.of(case.0)) == case.1
+        assert text(r.target.of(case.0)) == case.2
+        assert rewritten(case.0, "").starts_with("${case.3}\r\nHost: ${case.1}\r\n")
+    }
+}
+
+test "smuggling and malformed requests are refused" {
+    let cases: Vec<(str, u16)> = [
+        ("Content-Length: 5\r\nTransfer-Encoding: chunked\r\n", 400),
+        ("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", 400),
+        ("Content-Length: 5\r\nContent-Length: 6\r\n", 400),
+        ("Content-Length: 5, 5\r\n", 400),
+        ("Content-Length: +5\r\n", 400),
+        ("Content-Length: -5\r\n", 400),
+        ("Content-Length: 0x5\r\n", 400),
+        ("Content-Length: 5 5\r\n", 400),
+        ("Content-Length: 5;\r\n", 400),
+        ("Content-Length:\r\n", 400),
+        ("Content-Length: 18446744073709551616\r\n", 413),
+        ("Content-Length: 99999999999999999999999999\r\n", 413),
+        ("Content-Length: 99999999999999999999999999x\r\n", 400),
+        ("Content_Length: 5\r\n", 400),
+        ("Content.Length: 5\r\n", 400),
+        ("Transfer_Encoding: chunked\r\n", 400),
+        ("Transfer-Encoding: gzip, chunked\r\n", 501),
+        ("Transfer-Encoding: chunked, gzip\r\n", 501),
+        ("Transfer-Encoding: chunked, chunked\r\n", 501),
+        ("Transfer-Encoding: identity\r\n", 501),
+        ("Transfer-Encoding: xchunked\r\n", 501),
+        ("Transfer-Encoding: \"chunked\"\r\n", 501),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n", 400),
+        ("Transfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n", 400),
+        ("Transfer-Encoding:\r\n", 400),
+        ("Transfer-Encoding: \x0bchunked\r\n", 400),
+        ("Transfer-Encoding : chunked\r\n", 400),
+        ("Transfer-Encoding\t: chunked\r\n", 400),
+        (" Transfer-Encoding: chunked\r\n", 400),
+        ("Transfer-Encoding:\r\n chunked\r\n", 400),
+        ("X: a\r\n\tb\r\n", 400),
+        ("X: a\nTransfer-Encoding: chunked\r\n", 400),
+        ("X: a\rTransfer-Encoding: chunked\r\n", 400),
+        ("X: a\r\r\n", 400),
+        ("X: a\0\nY: b\r\n", 400),
+        ("X: a\n\nY: b\r\n", 400),
+        ("X: a\0b\r\n", 400),
+        ("X: a\x7fb\r\n", 400),
+        ("X\0Y: a\r\n", 400),
+        ("no colon\r\n", 400),
+        ("NoColon\r\n", 400),
+        (": empty\r\n", 400),
+        ("Host: b\r\n", 400),
+        ("\r\nGET /admin HTTP/1.1\r\nHost: a\r\n", 400),
+    ]
+    for case in cases {
+        std.test.assert_eq(case.0, request_status("POST / HTTP/1.1\r\nHost: a\r\n${case.0}\r\n"), case.1)
+    }
+}
+
+test "malformed request lines and hosts are refused" {
+    let cases: Vec<(str, u16)> = [
+        ("GET / HTTP/1.1\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost:\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a, b\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n", 400),
+        ("GET http://u@a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET http:///x HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET ftp://a/ HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET a HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET * HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET  / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /  HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.1 \r\nHost: a\r\n\r\n", 400),
+        ("GET /a b HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET\t/ HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /\0 HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /\n HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        (" GET / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("G(T / HTTP/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET /\r\nHost: a\r\n\r\n", 400),
+        ("GET / http/1.1\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/11\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.x\r\nHost: a\r\n\r\n", 400),
+        ("GET / HTTP/1.2\r\nHost: a\r\n\r\n", 505),
+        ("GET / HTTP/0.9\r\nHost: a\r\n\r\n", 505),
+        ("PRI * HTTP/2.0\r\n\r\n", 505),
+        ("CONNECT a:443 HTTP/1.1\r\nHost: a\r\n\r\n", 501),
+        ("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17\r\n\r\n", 431),
+        ("", 400),
+        ("\r\n\r\n", 400),
+        ("GET / HTTP/1.1\r\nHost: a\r\n", 400),
+    ]
+    for case in cases {
+        std.test.assert_eq(case.0, request_status(case.0), case.1)
+    }
+}
+
+test "a head is limited in bytes and fields" {
+    let most = "GET / HTTP/1.1\r\nHost: a\r\n"
+    for _ in 1..MAX_FIELDS { most.push("a: b\r\n") }
+    let more = "${most}a: b\r\n\r\n"
+    most.push("\r\n")
+    assert request_status(most) == 0
+    assert whole_scan(most) == .Ok(.Some(most.len()))
+    assert request_status(more) == 431
+    assert whole_scan(more) == .Err(Refused { status: 431 })
+
+    let start = "GET / HTTP/1.1\r\nHost: a\r\nX: "
+    let fill = std.bytes.Bytes.new()
+    fill.push_str(start)
+    fill.resize(MAX_HEAD - 4, 'x')
+    let over = std.bytes.Bytes.new()
+    over.push_bytes(fill)
+    fill.push_str("\r\n\r\n")
+    over.push_str("x\r\n\r\n")
+    assert whole_scan(fill) == .Ok(.Some(MAX_HEAD))
+    assert whole_scan(over) == .Err(Refused { status: 431 })
+    let fields = Fields.new()
+    assert (try parse_request(fill, mut fields)).is_ok()
+    assert (try parse_request(over, mut fields)).err() == .Some(Refused { status: 431 })
+}
+
+test "a head's end is found in pieces, and the next message is left alone" {
+    let d = "GET / HTTP/1.1\r\nHost: a\r\n\r\nGET /next"
+    let scan = Scan.new()
+    for n in 0..27 {
+        assert scan.find_end(d[0..n])? == .None
+    }
+    assert scan.find_end(d[0..27])? == .Some(27)
+    assert scan.find_end(d)? == .Some(27)
+}
+
+test "a head with bare line feeds is refused at once" {
+    let bad = Refused { status: 400 }
+    assert whole_scan("GET / HTTP/1.1\n") == .Err(bad)
+    assert whole_scan("GET / HTTP/1.1\r\nHost: a\n") == .Err(bad)
+    assert whole_scan("GET / HTTP/1.1\r\n\n") == .Err(bad)
+    assert whole_scan("\n") == .Err(bad)
+    assert whole_scan("\r\n") == .Err(bad)
+}
+
+test "an answer's framing" {
+    let get = plain_request()
+    let head = Request { is_head: true, ..get }
+    let cases: Vec<(str, Request, Framing, bool)> = [
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", get, .Length(5), true),
+        ("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n", head, .Empty, true),
+        ("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n", get, .Chunked, true),
+        ("HTTP/1.1 200 \r\n\r\n", get, .UntilClose, false),
+        ("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 5\r\n\r\n", get, .Length(5), false),
+        ("HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n", get, .Length(5), false),
+        ("HTTP/1.0 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\n", get, .Length(5), true),
+        ("HTTP/1.1 100 Continue\r\n\r\n", get, .Empty, true),
+        ("HTTP/1.1 204 No Content\r\n\r\n", get, .Empty, true),
+        ("HTTP/1.1 204 No Content\r\nContent-Length: 5\r\n\r\n", get, .Empty, false),
+        ("HTTP/1.1 204 No Content\r\nTransfer-Encoding: chunked\r\n\r\n", get, .Empty, false),
+        ("HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n", get, .Empty, true),
+    ]
+    for case in cases {
+        let .Ok(r) = answer_of(case.0, case.1) else { fail NotFound {} }
+        assert r.framing == case.2
+        assert r.keep_alive == case.3
+        assert !r.upgrade
+    }
+}
+
+test "bad answers are refused as a bad gateway" {
+    let cases = [
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n",
+        "HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "HTTP/1.1 200 OK\r\nX: a\r\n b\r\n\r\n",
+        "HTTP/1.1 200 OK\nX: a\r\n\r\n",
+        "HTTP/1.1 099 Low\r\n\r\n",
+        "HTTP/1.1 20 OK\r\n\r\n",
+        "HTTP/1.1 2000 OK\r\n\r\n",
+        "HTTP/1.1  200 OK\r\n\r\n",
+        "HTTP/2.0 200 OK\r\n\r\n",
+        "ICY 200 OK\r\n\r\n",
+        "\r\n\r\n",
+        "",
+    ]
+    for case in cases { std.test.assert_eq(case, answer_status(case), 502) }
+}
+
+test "only a request for a safe protocol can upgrade" {
+    let cases = [
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: websocket\r\n\r\n", true),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 0\r\n\r\n", true),
+        ("GET / HTTP/1.1\r\nHost: a\r\nUpgrade: websocket\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: \r\n\r\n", false),
+        ("GET / HTTP/1.0\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: h2c\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket, H2C\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: HTTP/2.0\r\n\r\n", false),
+        ("GET / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: TLS/1.2\r\n\r\n", false),
+        ("POST / HTTP/1.1\r\nHost: a\r\nConnection: upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\n", false),
+    ]
+    let answer = "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+    for case in cases {
+        let .Ok(r) = request_of(case.0) else { fail NotFound {} }
+        std.test.assert_eq(case.0, r.upgrade, case.1)
+        let sent = rewritten(case.0, "")
+        std.test.assert_eq(case.0, sent.contains("Upgrade: "), case.1)
+        std.test.assert_eq(case.0, sent.contains("Connection: Upgrade\r\n"), case.1)
+        match answer_of(answer, r) {
+            .Ok(a) => {
+                assert case.1 && a.upgrade && !a.keep_alive && a.framing == .Empty
+            }
+            .Err(refused) => {
+                assert !case.1 && refused.status == 502
+            }
+        }
+    }
+}
+
+test "a rewritten head carries only what the relay vouches for" {
+    let head = "POST /p HTTP/1.1\r\nAccept: a\r\nHost: visitor.example\r\nX-Forwarded-For: 1.1.1.1\r\nx_forwarded_proto: https\r\nForwarded: for=1.1.1.1\r\nX_Real-IP: 1.1.1.1\r\nCookie: b\r\nB: c\r\nConnection: close, X-Secret\r\nX-Secret: 1\r\nKeep-Alive: 5\r\nTE: trailers\r\nProxy-Connection: x\r\nUpgrade: websocket\r\nContent-Length: 007\r\nContent-Length: 7\r\nLast: d\r\n\r\n"
+    let want = "POST /p HTTP/1.1\r\nHost: localhost:3000\r\nAccept: a\r\nCookie: b\r\nB: c\r\nLast: d\r\nContent-Length: 7\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n"
+    assert rewritten(head, "localhost:3000") == want
+}
+
+test "a rewritten head keeps chunked framing and HTTP/1.0 keep-alive" {
+    assert rewritten("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n", "") == "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n"
+    assert rewritten("GET / HTTP/1.0\r\nConnection: Keep-Alive\r\nHost: a\r\n\r\n", "") == "GET / HTTP/1.0\r\nHost: a\r\nConnection: keep-alive\r\nX-Forwarded-For: 192.0.2.1\r\n\r\n"
+}
+
+test "a value cannot start a new field" {
+    let out = std.bytes.Bytes.new()
+    push_field(mut out, "X", "a\r\nEvil: 1\0")
+    assert text(out) == "X: a  Evil: 1 \r\n"
+}
+
+test "names a visitor could lie with" {
+    let lies = ["X-Forwarded-For", "x-forwarded-host", "X_Forwarded_For", "X-Forwarded_Proto", "X.Forwarded.For", "X-Forwarded-Anything", "FORWARDED", "X-Real-IP", "x_real_ip"]
+    for name in lies { std.test.assert_eq(name, is_forwarding(name), true) }
+    let fine = ["", "X-Forward", "Forwarde", "Forwarded1", "X-Real-IPs", "Accept", "MX-Forwarded-For", "X-Real-Id"]
+    for name in fine { std.test.assert_eq(name, is_forwarding(name), false) }
+}
+
+test "the label under a domain" {
+    let cases = [
+        ("demo.tunnel.example.com:8080", "demo"),
+        ("demo.tunnel.example.com", "demo"),
+        ("De-m0.TUNNEL.example.com", "De-m0"),
+        ("tunnel.example.com", "none"),
+        ("a.demo.tunnel.example.com", "none"),
+        (".tunnel.example.com", "none"),
+        ("demo.tunnel.example.com.", "none"),
+        ("demo.tunnel.example.org", "none"),
+        ("demotunnel.example.com", "none"),
+        ("-a.tunnel.example.com", "none"),
+        ("a-.tunnel.example.com", "none"),
+        ("a_b.tunnel.example.com", "none"),
+        ("demo.tunnel.example.com:", "none"),
+        ("demo.tunnel.example.com:80a", "none"),
+        ("demo.tunnel.example.com:65536", "none"),
+        ("demo.tunnel.example.com:80:80", "none"),
+        ("[::1]:80", "none"),
+        ("", "none"),
+        ("abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcd.tunnel.example.com", "none"),
+    ]
+    for case in cases {
+        let got = match label_under(case.0, "tunnel.example.com") {
+            .Some(label) => text(label)
+            .None => "none"
+        }
+        std.test.assert_eq(case.0, got, case.1)
+    }
+    assert label_under("demo.", "").is_none()
+}
+
+test "a reply is complete and escapes what it repeats" {
+    let out = std.bytes.Bytes.new()
+    write_reply(mut out, Reply { status: 401, content_type: "text/plain", challenge: "Basic realm=\"demo\"" }, "no")
+    assert text(out) == "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nWWW-Authenticate: Basic realm=\"demo\"\r\nConnection: close\r\n\r\nno"
+
+    out.clear()
+    write_page(mut out, Reply { status: 404 }, "No tunnel <script>&\"")
+    let page = text(out)
+    assert page.contains("<p>No tunnel &lt;script&gt;&amp;&quot;</p>")
+    let fields = Fields.new()
+    let .Some(end) = whole_scan(out).ok() ?? .None else { fail NotFound {} }
+    let answer = parse_response(out.view_range(0, end), plain_request(), mut fields)?
+    assert answer.status == 404 && !answer.keep_alive
+    assert answer.framing == .Length(out.len() - end)
+
+    out.clear()
+    write_page(mut out, Reply { status: 404, is_head: true }, "x")
+    assert whole_scan(out) == .Ok(.Some(out.len()))
+}
+
+@derive(Copy, Eq, Show)
+priv struct Verdict { taken: u64, done: bool, status: u16 }
+
+priv fn follow(framing: Framing, d: [u8], pieces: Vec<u64>) -> Verdict {
+    let body = Body.new(framing)
+    let at: u64 = 0
+    let turn: u64 = 0
+    while at < d.len() && !body.is_done() {
+        let size = if pieces.len() == 0 { d.len() } else { pieces[turn % pieces.len()] }
+        let end = std.num.min(at + size, d.len())
+        turn += 1
+        match try body.take(d[at..end]) {
+            .Ok(n) => {
+                assert n <= end - at
+                assert n == end - at || body.is_done()
+                at += n
+            }
+            .Err(refused) => { return Verdict { taken: 0, done: false, status: refused.status } }
+        }
+    }
+    Verdict { taken: at, done: body.is_done(), status: 0 }
+}
+
+test "bodies end where their framing says" {
+    let next = "GET /"
+    let cases: Vec<(Framing, str)> = [
+        (.Empty, ""),
+        (.Length(0), ""),
+        (.Length(3), "abc"),
+        (.Chunked, "0\r\n\r\n"),
+        (.Chunked, "3\r\nabc\r\n0\r\n\r\n"),
+        (.Chunked, "00A\r\n0123456789\r\n0\r\n\r\n"),
+        (.Chunked, "1;a=b;c=\"d\"\r\nx\r\n0;z\r\nTrailer: 1\r\nOther:\r\n\r\n"),
+        (.Chunked, "1 \t;a\r\nx\r\n0  \r\n\r\n"),
+    ]
+    for case in cases {
+        let d = "${case.1}$next"
+        let want = Verdict { taken: case.1.len(), done: true, status: 0 }
+        std.test.assert_eq(case.1, follow(case.0, d, []), want)
+        std.test.assert_eq(case.1, follow(case.0, d, [1]), want)
+    }
+    assert follow(.UntilClose, next, []) == Verdict { taken: next.len(), done: false, status: 0 }
+    assert follow(.Chunked, "3\r\nab", [1]) == Verdict { taken: 5, done: false, status: 0 }
+}
+
+test "malformed chunks are refused" {
+    let long = "1;"
+    for _ in 0..MAX_CHUNK_LINE { long.push("x") }
+    let trailers = "0\r\n"
+    for _ in 0..2000 { trailers.push("a: b\r\n") }
+    let cases: Vec<(str, u16)> = [
+        ("\r\n", 400),
+        ("x\r\n", 400),
+        ("-1\r\n", 400),
+        ("0x1\r\n", 400),
+        (" 1\r\n", 400),
+        ("1 1\r\n", 400),
+        ("1\nx", 400),
+        ("1\rx", 400),
+        ("1;a\nx", 400),
+        ("1;a\0\r\n", 400),
+        ("1\r\nxy", 400),
+        ("1\r\nx\n", 400),
+        ("1\r\nx\rx", 400),
+        (";a\r\n", 400),
+        ("FFFFFFFFFFFFFFFFF\r\n", 413),
+        ("10000000000000000\r\n", 413),
+        ("0\r\n folded\r\n", 400),
+        ("0\r\nA b: c\r\n", 400),
+        ("0\r\n: c\r\n", 400),
+        ("0\r\nA: b\n", 400),
+        ("0\r\nA: \0\r\n", 400),
+        ("0\r\nA\r\n", 400),
+        ("0\r\n\rx", 400),
+        ("0\r\n\n", 400),
+        (long, 400),
+        (trailers, 431),
+    ]
+    for case in cases {
+        std.test.assert_eq(case.0, follow(.Chunked, case.0, []).status, case.1)
+    }
+}
+
+priv fn draw_chunked(mut t: std.Tape) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..t.pick(5) {
+        let size = 1 + t.pick(40)
+        out.push_hex(size, 1 + t.pick(4), .Lower)
+        if t.pick(3) == 0 { out.push_str(";ext=\"1\"") }
+        out.push_str("\r\n")
+        for _ in 0..size { out.push_byte(t.pick(256).to_u8()) }
+        out.push_str("\r\n")
+    }
+    out.push_str("0\r\n")
+    for _ in 0..t.pick(3) { out.push_str("Sum: 12\r\n") }
+    out.push_str("\r\n")
+    let whole = out.len()
+    if t.pick(3) == 0 { out.set(t.pick(whole), t.pick(256).to_u8()) }
+    for _ in 0..t.pick(10) { out.push_byte(t.pick(256).to_u8()) }
+    out.into_vec()
+}
+
+priv fn draw_pieces(mut t: std.Tape) -> Vec<u64> {
+    let pieces: Vec<u64> = []
+    for _ in 0..1 + t.pick(8) { pieces.push(1 + t.pick(20)) }
+    pieces
+}
+
+test "a body gives the same answer however it is split" {
+    verify.property(seed: 7101, trials: 1500) { mut t =>
+        let d = draw_chunked(mut t)
+        let framing = match t.pick(6) {
+            0 => Framing.Length(t.pick(80))
+            1 => Framing.UntilClose
+            _ => Framing.Chunked
+        }
+        follow(framing, d, []) == follow(framing, d, draw_pieces(mut t))
+    }
+}
+
+priv fn draw_head(mut t: std.Tape) -> Vec<u8> {
+    let parts = [
+        "GET ", "HEAD ", "OPTIONS ", "/", "*", "http://a", " HTTP/1.1", " HTTP/1.0", "\r\n", "\r\n", "\r\n\r\n", "Host: a\r\n",
+        "Host:", "Content-Length: 5\r\n", "Content-Length:", "Transfer-Encoding: chunked\r\n", "Connection: ", "upgrade, x",
+        "Upgrade: websocket\r\n", ",", ":", " ", "\t", "\r", "\n", "HTTP/1.1 200 OK\r\n", "HTTP/1.1 101", "X-Forwarded-For: 1\r\n",
+    ]
+    let out = std.bytes.Bytes.new()
+    if t.pick(2) == 0 { out.push_str("GET / HTTP/1.1\r\nHost: a\r\n") }
+    for _ in 0..t.pick(14) {
+        if t.pick(8) == 0 {
+            out.push_byte(t.pick(256).to_u8())
+        } else {
+            out.push_str(parts[t.pick(parts.len())])
+        }
+    }
+    if t.pick(4) != 0 { out.push_str("\r\n\r\n") }
+    out.into_vec()
+}
+
+test "a head's end is the same however it arrives" {
+    verify.property(seed: 7102, trials: 1500) { mut t =>
+        let d = draw_head(mut t)
+        let pieces = draw_pieces(mut t)
+        let scan = Scan.new()
+        let split: Result<Option<u64>, Refused> = .Ok(.None)
+        let at: u64 = 0
+        let turn: u64 = 0
+        while at < d.len() && split == .Ok(.None) {
+            at = std.num.min(at + pieces[turn % pieces.len()], d.len())
+            turn += 1
+            split = try scan.find_end(d.view_of()[0..at])
+        }
+        split == whole_scan(d)
+    }
+}
+
+test "arbitrary bytes never trap, and a rewritten head parses to the same request" {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "accepted")
+    reach.expect(.Sometimes, "refused")
+    let asked = plain_request()
+    verify.property(seed: 7103, trials: 3000) { mut t =>
+        let d = if t.pick(4) == 0 { t.bytes(200) } else { draw_head(mut t) }
+        let fields = Fields.new()
+        let _ = try parse_response(d, Request { upgrade: t.pick(2) == 0, ..asked }, mut fields)
+        let _ = whole_scan(d)
+        let _ = follow(.Chunked, d, [])
+        let _ = is_forwarding(d)
+        let _ = label_under(d, "a")
+        match try parse_request(d, mut fields) {
+            .Err(_) => {
+                reach.sometimes("refused", true)
+                true
+            }
+            .Ok(r) => {
+                reach.sometimes("accepted", true)
+                let out = std.bytes.Bytes.new()
+                rewrite_request(d, fields, r, "", mut out, is_forwarding) { mut o => push_field(mut o, "X-Real-IP", d) }
+                let again = Fields.new()
+                match try parse_request(out, mut again) {
+                    .Err(_) => false
+                    .Ok(s) => {
+                        s.method.of(out).eq(r.method.of(d)) && s.host.of(out).eq(r.host.of(d)) && s.framing == r.framing && s.upgrade == r.upgrade && s.is_head == r.is_head && whole_scan(out) == .Ok(.Some(out.len())) && again.find(out, "x-forwarded-for").is_none()
+                    }
+                }
+            }
+        }
+    }
+    reach.assert_all()
+}
+
+test "the SIMD byte classes match their definitions" {
+    let one: Vec<u8> = [0]
+    for i in 0..256 {
+        let c = i.to_u8()
+        one[0] = c
+        let marks: [u8] = "!#$%&'*+-.^_`|~"
+        let token = is_alnum(c) || std.bytes.find_byte(marks, 0, marks.len(), c) < marks.len()
+        assert is_token(c) == token
+        assert (std.bytes.find_stop_nibble(one, 0, 1, CONTROL_LO, CONTROL_HI) == 0) == is_control(c)
+        assert (std.bytes.find_stop_nibble(one, 0, 1, BLANK_LO, BLANK_HI) == 0) == (c <= ' ' || c == 127)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn parse_again(head: [u8], mut fields: Fields, mut out: std.bytes.Bytes) -> bool {
+    let result = try parse_request(head, mut fields)
+    let .Ok(request) = result else { return false }
+    rewrite_request(head, fields, request, "localhost", mut out, is_forwarding) { mut o => push_field(mut o, "X-Forwarded-For", "192.0.2.1") }
+    true
+}
+
+test "parsing and rewriting allocate nothing once warm" {
+    let head = "GET / HTTP/1.1\r\nHost: a\r\nAccept: b\r\nConnection: x\r\nX: 1\r\n\r\n"
+    let fields = Fields.new()
+    let out = std.bytes.Bytes.with_capacity(4096)
+    parse_request(head, mut fields)?
+    assert parse_again(head, mut fields, mut out)
+}

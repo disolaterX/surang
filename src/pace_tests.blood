@@ -1,0 +1,101 @@
+namespace surang.pace
+
+priv const MS: u64 = 1_000_000
+
+priv fn read(text: str) -> Option<u64> {
+    (try parse(text)).ok()
+}
+
+test "rates are read in decimal units" {
+    assert read("800000") == .Some(800_000)
+    assert read("5MB") == .Some(5_000_000)
+    assert read("500KB") == .Some(500_000)
+    assert read("1GB") == .Some(1_000_000_000)
+    assert read("7B") == .Some(7)
+    assert read("0") == .Some(0)
+}
+
+test "bad rates are refused" {
+    let bad: Vec<str> = [
+        "", "MB", "-5MB", "+5MB", "5 MB", " 5MB", "5TB", "1.5MB", "5MBs", "5é",
+        "18446744073709551616", "18446744073709551615GB",
+    ]
+    for text in bad {
+        assert read(text) == .None
+    }
+}
+
+test "rate 0 never limits" {
+    let p = Pace.new(0, 5)
+    p.spend(std.u64.MAX)
+    assert p.allow(5) == std.u64.MAX
+    assert p.wait(5) == 0
+}
+
+test "the burst is a quarter second but at least 64 KiB" {
+    let slow = Pace.new(1000, 0)
+    assert slow.allow(0) == 65536
+    let fast = Pace.new(8_000_000, 0)
+    assert fast.allow(0) == 2_000_000
+    assert fast.allow(3600 * SECOND) == 2_000_000
+}
+
+test "an empty bucket opens exactly when wait says" {
+    let p = Pace.new(1_000_000, 0)
+    p.spend(p.allow(0))
+    assert p.allow(0) == 0
+    let wait = p.wait(0)
+    assert wait > 0
+    assert p.allow(wait - 1) == 0
+    assert p.wait(wait - 1) == 1
+    assert p.allow(wait) > 0
+    assert p.wait(wait) == 0
+}
+
+test "overspending is paid back, and a huge overspend stays bounded" {
+    let p = Pace.new(1_000_000, 0)
+    p.spend(p.allow(0) + 100_000)
+    assert p.allow(100 * MS) == 0
+    assert p.allow(130 * MS) > 0
+    p.spend(std.u64.MAX)
+    p.spend(std.u64.MAX)
+    assert p.allow(130 * MS) == 0
+    assert p.wait(130 * MS) < SECOND
+}
+
+test "a clock that steps back gives nothing and does not trap" {
+    let p = Pace.new(1_000_000, SECOND)
+    p.spend(p.allow(SECOND))
+    assert p.allow(0) == 0
+    assert p.wait(0) > 0
+}
+
+test "extreme rates and times do not trap" {
+    for rate in [1u64, 49, 50, MAX_RATE, std.u64.MAX] {
+        let p = Pace.new(rate, 0)
+        p.spend(std.u64.MAX)
+        assert p.wait(0) > 0
+        assert p.allow(std.u64.MAX) > 0
+        p.spend(std.u64.MAX)
+        assert p.allow(std.u64.MAX) == 0
+    }
+}
+
+test "over any run of steps the traffic is the burst plus rate times time" {
+    verify.property(seed: 21, trials: 150) { mut t =>
+        let rate = t.uint_span(100_000, 50_000_000)
+        let p = Pace.new(rate, 0)
+        let burst = p.allow(0)
+        p.spend(burst)
+        let now: u64 = 0
+        let passed = burst
+        for _ in 0..100u64 {
+            now += t.pick(3 * MS)
+            let n = p.allow(now)
+            passed += n
+            p.spend(n)
+        }
+        let earned = now * rate / SECOND
+        passed <= burst + earned && passed + rate / 50 + 1 >= burst + earned
+    }
+}

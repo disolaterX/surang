@@ -1,0 +1,783 @@
+namespace surang.http
+
+pub const MAX_HEAD: u64 = 32768
+pub const MAX_FIELDS: u64 = 128
+priv const MAX_CHUNK_LINE: u64 = 1024
+priv const MAX_TRAILER: u64 = 8192
+priv const MAX_OPTIONS: u64 = 16
+
+priv const CONTROL_LO: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 7]
+priv const CONTROL_HI: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const BLANK_LO: [u8; 16] = [3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 5]
+priv const BLANK_HI: [u8; 16] = [1, 1, 2, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
+priv const TOKEN_LO: [u8; 16] = [58, 63, 62, 63, 63, 63, 63, 63, 62, 62, 61, 21, 52, 21, 61, 28]
+priv const TOKEN_HI: [u8; 16] = [0, 0, 1, 2, 4, 8, 16, 32, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// `status` is what to answer the sender with; 502 when the service sent the bad bytes.
+@derive(Copy, Eq, Show)
+pub struct Refused { pub status: u16 }
+
+@derive(Copy, Eq, Show)
+pub struct Range { pub from: u32, pub to: u32 }
+
+pub fn Range.of(r: Range, d: [u8]) -> [u8] from { d } {
+    d[r.from.to_u64()..r.to.to_u64()]
+}
+
+priv fn range(from: u64, to: u64) -> Range {
+    Range { from: from.to_u32(), to: to.to_u32() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Version { Http10, Http11 }
+
+@derive(Copy, Eq, Show)
+pub enum Framing {
+    Empty
+    Length { bytes: u64 }
+    Chunked
+    UntilClose
+}
+
+@derive(Copy, Eq, Show)
+pub struct Request {
+    pub method: Range
+    /// Path and query, also when the request named a whole URL.
+    pub target: Range
+    pub host: Range
+    pub version: Version
+    pub framing: Framing
+    pub keep_alive: bool
+    pub upgrade: bool
+    pub is_head: bool
+    priv options: bool
+    priv names_fields: bool
+}
+
+@derive(Copy, Eq, Show)
+pub struct Response {
+    pub status: u16
+    pub version: Version
+    pub framing: Framing
+    pub keep_alive: bool
+    pub upgrade: bool
+}
+
+@derive(Copy, Eq)
+priv enum Kind { Plain, Host, Connection, Upgrade, Hop, Framing }
+
+@derive(Copy)
+priv struct Field {
+    name: Range
+    value: Range
+    kind: Kind
+}
+
+/// The field table of one head. Keep one per connection: parsing reuses its storage.
+pub struct Fields { priv rows: Vec<Field> }
+
+pub fn Fields.new() -> Fields {
+    Fields { rows: [] }
+}
+
+pub fn Fields.len(f: Fields) -> u64 {
+    f.rows.len()
+}
+
+pub fn Fields.name(f: Fields, d: [u8], i: u64) -> [u8] from { d } {
+    f.rows[i].name.of(d)
+}
+
+pub fn Fields.value(f: Fields, d: [u8], i: u64) -> [u8] from { d } {
+    f.rows[i].value.of(d)
+}
+
+/// The first value of `name`, in any case.
+pub fn Fields.find(f: Fields, d: [u8], name: str) -> Option<[u8]> from { d } {
+    for i in 0..f.rows.len() {
+        let row = f.rows[i]
+        if is(d, row.name, name) { return .Some(row.value.of(d)) }
+    }
+    .None
+}
+
+/// Finds the end of a head that arrives in pieces. Use a new one for each head.
+@derive(Copy)
+pub struct Scan { priv line: u64, priv seen: u64, priv lines: u64 }
+
+pub fn Scan.new() -> Scan {
+    Scan { line: 0, seen: 0, lines: 0 }
+}
+
+/// `d` starts at the head and grows between calls. The answer is the head's length, blank line included.
+pub fn Scan.find_end(mut s: Scan, d: [u8]) -> Option<u64> fails { Refused } {
+    let to = std.num.min(d.len(), MAX_HEAD)
+    while s.seen < to {
+        let lf = std.bytes.find_byte(d, s.seen, to, '\n')
+        if lf == to {
+            s.seen = to
+            break
+        }
+        if lf == s.line || d[lf - 1] != '\r' { fail Refused { status: 400 } }
+        if lf == s.line + 1 {
+            if s.lines == 0 { fail Refused { status: 400 } }
+            return .Some(lf + 1)
+        }
+        s.lines += 1
+        if s.lines > MAX_FIELDS + 1 { fail Refused { status: 431 } }
+        s.line = lf + 1
+        s.seen = lf + 1
+    }
+    if to == MAX_HEAD { fail Refused { status: 431 } }
+    .None
+}
+
+@derive(Copy)
+priv struct Facts {
+    hosts: u64 = 0
+    host: Range = Range { from: 0, to: 0 }
+    length: Option<u64> = .None
+    chunked: bool = false
+    close: bool = false
+    keep_alive: bool = false
+    wants_upgrade: bool = false
+    protocols: u64 = 0
+    unsafe_protocol: bool = false
+    options: u64 = 0
+    named: bool = false
+}
+
+priv fn is_token(c: u8) -> bool {
+    TOKEN_LO[(c & 15).to_u64()] & TOKEN_HI[(c >> 4).to_u64()] != 0
+}
+
+priv fn is_control(c: u8) -> bool {
+    (c < ' ' && c != '\t') || c == 127
+}
+
+priv fn is_alnum(c: u8) -> bool {
+    let lower = c | 32
+    (c >= '0' && c <= '9') || (lower >= 'a' && lower <= 'z')
+}
+
+priv fn is(d: [u8], r: Range, lit: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(d, r.from.to_u64(), r.to.to_u64(), lit)
+}
+
+priv fn starts_like(name: [u8], lit: str) -> bool {
+    let want: [u8] = lit
+    if name.len() < want.len() { return false }
+    for i in 0..want.len() {
+        let c = name[i]
+        let same = if is_alnum(c) { c | 32 == want[i] } else { want[i] == '-' }
+        if !same { return false }
+    }
+    true
+}
+
+/// Whether a visitor could lie with this field. Any separator counts as a hyphen, as CGI-style servers read it.
+pub fn is_forwarding(name: [u8]) -> bool {
+    starts_like(name, "x-forwarded") ||
+        (name.len() == 9 && (starts_like(name, "forwarded") || starts_like(name, "x-real-ip")))
+}
+
+priv fn trimmed(d: [u8], from: u64, to: u64) -> Range {
+    let a = from
+    let b = to
+    while a < b && (d[a] == ' ' || d[a] == '\t') { a += 1 }
+    while b > a && (d[b - 1] == ' ' || d[b - 1] == '\t') { b -= 1 }
+    range(a, b)
+}
+
+priv fn next_item(d: [u8], mut at: u64, to: u64) -> Range {
+    let comma = std.bytes.find_byte(d, at, to, ',')
+    let item = trimmed(d, at, comma)
+    at = if comma < to { comma + 1 } else { to }
+    item
+}
+
+priv fn read_connection(d: [u8], value: Range, mut facts: Facts) fails { Refused } {
+    let at = value.from.to_u64()
+    let to = value.to.to_u64()
+    while at < to {
+        let item = next_item(d, mut at, to)
+        if item.from == item.to {
+        } else if is(d, item, "keep-alive") {
+            facts.keep_alive = true
+        } else if is(d, item, "close") {
+            facts.close = true
+        } else if is(d, item, "upgrade") {
+            facts.wants_upgrade = true
+        } else {
+            facts.named = true
+        }
+        facts.options += 1
+        if facts.options > MAX_OPTIONS { fail Refused { status: 431 } }
+    }
+}
+
+priv fn read_protocols(d: [u8], value: Range, mut facts: Facts) {
+    let at = value.from.to_u64()
+    let to = value.to.to_u64()
+    while at < to {
+        let item = next_item(d, mut at, to)
+        if item.from < item.to {
+            let name = item.of(d)
+            facts.protocols += 1
+            if starts_like(name, "h2") || begins(name, "http") || begins(name, "tls") {
+                facts.unsafe_protocol = true
+            }
+        }
+    }
+}
+
+priv fn begins(d: [u8], lit: str) -> bool {
+    d.len() >= lit.len() && std.bytes.eq_ignore_ascii_case(d, 0, lit.len(), lit)
+}
+
+priv fn read_length(d: [u8], value: Range, mut facts: Facts) fails { Refused } {
+    if value.from == value.to { fail Refused { status: 400 } }
+    let sum: u64 = 0
+    let huge = false
+    for c in value.of(d) {
+        if c < '0' || c > '9' { fail Refused { status: 400 } }
+        let digit = (c - '0').to_u64()
+        if huge || sum > (std.u64.MAX - digit) / 10 {
+            huge = true
+        } else {
+            sum = sum * 10 + digit
+        }
+    }
+    if huge { fail Refused { status: 413 } }
+    if facts.length is .Some(before) && before != sum { fail Refused { status: 400 } }
+    facts.length = .Some(sum)
+}
+
+priv fn read_field(d: [u8], name: Range, value: Range, mut facts: Facts) -> Kind fails { Refused } {
+    match name.to - name.from {
+        2 if is(d, name, "te") => .Hop
+        4 if is(d, name, "host") => {
+            facts.hosts += 1
+            facts.host = value
+            .Host
+        }
+        7 if is(d, name, "upgrade") => {
+            read_protocols(d, value, mut facts)
+            .Upgrade
+        }
+        10 if is(d, name, "connection") => {
+            read_connection(d, value, mut facts)?
+            .Connection
+        }
+        10 if is(d, name, "keep-alive") => .Hop
+        14 if starts_like(name.of(d), "content-length") => {
+            if !is(d, name, "content-length") { fail Refused { status: 400 } }
+            read_length(d, value, mut facts)?
+            .Framing
+        }
+        16 if is(d, name, "proxy-connection") => .Hop
+        17 if starts_like(name.of(d), "transfer-encoding") => {
+            if facts.chunked || !is(d, name, "transfer-encoding") || value.from == value.to {
+                fail Refused { status: 400 }
+            }
+            if !is(d, value, "chunked") { fail Refused { status: 501 } }
+            facts.chunked = true
+            .Framing
+        }
+        _ => .Plain
+    }
+}
+
+priv fn read_fields(d: [u8], from: u64, mut fields: Fields) -> Facts fails { Refused } {
+    let facts = Facts {}
+    let end = d.len() - 2
+    let at = from
+    fields.rows.clear()
+    while at < end {
+        let colon = std.bytes.find_stop_nibble_not(d, at, end, TOKEN_LO, TOKEN_HI)
+        if colon == at || colon == end || d[colon] != ':' { fail Refused { status: 400 } }
+        let stop = std.bytes.find_stop_nibble(d, colon + 1, end, CONTROL_LO, CONTROL_HI)
+        if stop == end || d[stop] != '\r' || d[stop + 1] != '\n' { fail Refused { status: 400 } }
+        if fields.rows.len() == MAX_FIELDS { fail Refused { status: 431 } }
+        let name = range(at, colon)
+        let value = trimmed(d, colon + 1, stop)
+        let kind = read_field(d, name, value, mut facts)?
+        fields.rows.push(Field { name, value, kind })
+        at = stop + 2
+    }
+    if facts.chunked && facts.length is .Some(_) { fail Refused { status: 400 } }
+    facts
+}
+
+priv fn check_whole(d: [u8]) fails { Refused } {
+    if d.len() > MAX_HEAD { fail Refused { status: 431 } }
+    if !d.ends_with(b"\r\n\r\n") { fail Refused { status: 400 } }
+}
+
+priv fn read_version(d: [u8]) -> Version fails { Refused } {
+    if d.len() != 8 || !d.starts_with(b"HTTP/") || d[6] != '.' { fail Refused { status: 400 } }
+    let major = d[5]
+    let minor = d[7]
+    if major < '0' || major > '9' || minor < '0' || minor > '9' { fail Refused { status: 400 } }
+    if major != '1' || minor > '1' { fail Refused { status: 505 } }
+    if minor == '1' { .Http11 } else { .Http10 }
+}
+
+priv fn stays_open(version: Version, facts: Facts) -> bool {
+    !facts.close && (version == .Http11 || facts.keep_alive)
+}
+
+priv fn is_host(d: [u8]) -> bool {
+    for c in d {
+        if !(is_alnum(c) || c == '.' || c == '-' || c == ':' || c == '_' || c == '[' || c == ']') { return false }
+    }
+    d.len() > 0
+}
+
+/// `d` is exactly one head, as measured by `Scan.find_end`.
+pub fn parse_request(d: [u8], mut fields: Fields) -> Request fails { Refused } {
+    check_whole(d)?
+    let end = std.bytes.find_byte(d, 0, d.len(), '\r')
+    if d[end + 1] != '\n' { fail Refused { status: 400 } }
+    let gap = std.bytes.find_stop_nibble_not(d, 0, end, TOKEN_LO, TOKEN_HI)
+    if gap == 0 || gap == end || d[gap] != ' ' { fail Refused { status: 400 } }
+    let from = gap + 1
+    let to = std.bytes.find_stop_nibble(d, from, end, BLANK_LO, BLANK_HI)
+    if to == from || to == end || d[to] != ' ' { fail Refused { status: 400 } }
+    let version = read_version(d[to + 1..end])?
+    let method = range(0, gap)
+    let options = method.of(d).eq(b"OPTIONS")
+    if method.of(d).eq(b"CONNECT") { fail Refused { status: 501 } }
+
+    let facts = read_fields(d, end + 2, mut fields)?
+    if facts.hosts != 1 || (facts.chunked && version == .Http10) { fail Refused { status: 400 } }
+
+    let target = range(from, to)
+    let host = facts.host
+    if d[from] != '/' && !(options && target.of(d).eq(b"*")) {
+        let scheme: u64 = if begins(target.of(d), "http://") {
+            7
+        } else if begins(target.of(d), "https://") {
+            8
+        } else {
+            fail Refused { status: 400 }
+        }
+        let path = std.bytes.find_byte3(d, from + scheme, to, '/', '?', '#')
+        host = range(from + scheme, path)
+        target = range(path, to)
+    }
+    if !is_host(host.of(d)) || !(facts.host.from == facts.host.to || is_host(facts.host.of(d))) {
+        fail Refused { status: 400 }
+    }
+
+    let framing = if facts.chunked {
+        Framing.Chunked
+    } else if facts.length is .Some(bytes) {
+        Framing.Length(bytes)
+    } else {
+        Framing.Empty
+    }
+    let upgrade = version == .Http11 &&
+        facts.wants_upgrade &&
+        facts.protocols > 0 &&
+        !facts.unsafe_protocol &&
+        Body.new(framing).is_done()
+    Request {
+        method,
+        target,
+        host,
+        version,
+        framing,
+        keep_alive: stays_open(version, facts),
+        upgrade,
+        is_head: method.of(d).eq(b"HEAD"),
+        options,
+        names_fields: facts.named,
+    }
+}
+
+priv fn read_response(d: [u8], request: Request, mut fields: Fields) -> Response fails { Refused } {
+    check_whole(d)?
+    let end = std.bytes.find_stop_nibble(d, 0, d.len(), CONTROL_LO, CONTROL_HI)
+    if d[end] != '\r' || d[end + 1] != '\n' || end < 12 || d[8] != ' ' { fail Refused { status: 400 } }
+    let version = read_version(d[0..8])?
+    let status: u16 = 0
+    for i in 9..12 {
+        let c = d[i]
+        if c < '0' || c > '9' { fail Refused { status: 400 } }
+        status = status * 10 + (c - '0').to_u16()
+    }
+    if status < 100 || (end > 12 && d[12] != ' ') { fail Refused { status: 400 } }
+
+    let facts = read_fields(d, end + 2, mut fields)?
+    if facts.chunked && version == .Http10 { fail Refused { status: 400 } }
+    let upgrade = status == 101
+    if upgrade && !request.upgrade { fail Refused { status: 400 } }
+
+    let never_has_body = status < 200 || status == 204
+    let framing = if request.is_head || never_has_body || status == 304 {
+        Framing.Empty
+    } else if facts.chunked {
+        Framing.Chunked
+    } else if facts.length is .Some(bytes) {
+        Framing.Length(bytes)
+    } else {
+        Framing.UntilClose
+    }
+    let claims_body = facts.chunked || (facts.length ?? 0) > 0
+    Response {
+        status,
+        version,
+        framing,
+        keep_alive: stays_open(version, facts) &&
+            framing != .UntilClose &&
+            !upgrade &&
+            !(never_has_body && claims_body),
+        upgrade,
+    }
+}
+
+/// `d` is exactly one head. `request` is the request it answers.
+pub fn parse_response(d: [u8], request: Request, mut fields: Fields) -> Response fails { Refused } {
+    read_response(d, request, mut fields) catch { Refused { .. } => fail Refused { status: 502 } }
+}
+
+@derive(Copy, Eq)
+priv enum Step {
+    Done
+    Counted
+    UntilClose
+    Size
+    SizeMore
+    SizePad
+    Extension
+    SizeEnd
+    Data
+    DataCr
+    DataLf
+    Line
+    Name
+    Value
+    LineEnd
+    LastEnd
+}
+
+/// Follows a body through its framing, whatever pieces it arrives in.
+@derive(Copy)
+pub struct Body { priv step: Step, priv left: u64, priv spent: u64 }
+
+pub fn Body.new(framing: Framing) -> Body {
+    match framing {
+        .Empty => Body { step: .Done, left: 0, spent: 0 }
+        .Length(bytes) => Body { step: if bytes == 0 { .Done } else { .Counted }, left: bytes, spent: 0 }
+        .Chunked => Body { step: .Size, left: 0, spent: 0 }
+        .UntilClose => Body { step: .UntilClose, left: 0, spent: 0 }
+    }
+}
+
+/// False for a body that ends when its sender closes: the caller sees that end.
+pub fn Body.is_done(b: Body) -> bool {
+    b.step == .Done
+}
+
+/// How many of the next bytes belong to this body. The rest start the next message.
+pub fn Body.take(mut b: Body, d: [u8]) -> u64 fails { Refused } {
+    match b.step {
+        .Done => 0
+        .UntilClose => d.len()
+        .Counted => {
+            let n = std.num.min(d.len(), b.left)
+            b.left -= n
+            if b.left == 0 { b.step = .Done }
+            n
+        }
+        _ => take_chunked(mut b, d)?
+    }
+}
+
+priv fn hex_digit(c: u8) -> Option<u64> {
+    let lower = c | 32
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u64())
+    } else if lower >= 'a' && lower <= 'f' {
+        .Some((lower - 'a').to_u64() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn take_chunked(mut b: Body, d: [u8]) -> u64 fails { Refused } {
+    let at: u64 = 0
+    while at < d.len() && b.step != .Done {
+        if b.step == .Data {
+            let n = std.num.min(d.len() - at, b.left)
+            at += n
+            b.left -= n
+            if b.left == 0 { b.step = .DataCr }
+        } else {
+            b.step = after_byte(mut b, d[at])?
+            at += 1
+        }
+    }
+    at
+}
+
+priv fn after_byte(mut b: Body, c: u8) -> Step fails { Refused } {
+    b.spent += 1
+    match b.step {
+        .Size | .SizeMore | .SizePad | .Extension | .SizeEnd => {
+            if b.spent > MAX_CHUNK_LINE { fail Refused { status: 400 } }
+            after_size_byte(mut b, c)?
+        }
+        .DataCr if c == '\r' => .DataLf
+        .DataLf if c == '\n' => {
+            b.spent = 0
+            .Size
+        }
+        .Line | .Name | .Value | .LineEnd | .LastEnd => {
+            if b.spent > MAX_TRAILER { fail Refused { status: 431 } }
+            after_trailer_byte(b.step, c)?
+        }
+        _ => fail Refused { status: 400 }
+    }
+}
+
+priv fn after_size_byte(mut b: Body, c: u8) -> Step fails { Refused } {
+    let digits = b.step == .Size || b.step == .SizeMore
+    if digits && hex_digit(c) is .Some(digit) {
+        if b.left >> 60 != 0 { fail Refused { status: 413 } }
+        b.left = b.left << 4 | digit
+        return .SizeMore
+    }
+    match b.step {
+        .SizeMore | .SizePad if c == ' ' || c == '\t' => .SizePad
+        .SizeMore | .SizePad if c == ';' => .Extension
+        .SizeMore | .SizePad | .Extension if c == '\r' => .SizeEnd
+        .Extension if !is_control(c) => .Extension
+        .SizeEnd if c == '\n' => {
+            b.spent = 0
+            if b.left == 0 { .Line } else { .Data }
+        }
+        _ => fail Refused { status: 400 }
+    }
+}
+
+priv fn after_trailer_byte(step: Step, c: u8) -> Step fails { Refused } {
+    match step {
+        .Line if c == '\r' => .LastEnd
+        .Line | .Name if is_token(c) => .Name
+        .Name if c == ':' => .Value
+        .Value if c == '\r' => .LineEnd
+        .Value if !is_control(c) => .Value
+        .LineEnd if c == '\n' => .Line
+        .LastEnd if c == '\n' => .Done
+        _ => fail Refused { status: 400 }
+    }
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, value: [u8]) {
+    let at: u64 = 0
+    while at < value.len() {
+        let stop = std.bytes.find_stop_nibble(value, at, value.len(), CONTROL_LO, CONTROL_HI)
+        out.push_bytes(value[at..stop])
+        at = stop
+        if at < value.len() {
+            out.push_byte(' ')
+            at += 1
+        }
+    }
+}
+
+/// Control bytes in `value` become spaces, so a value can never start a new field.
+pub fn push_field(mut out: std.bytes.Bytes, name: str, value: [u8]) {
+    out.push_str(name)
+    out.push_str(": ")
+    push_value(mut out, value)
+    out.push_str("\r\n")
+}
+
+priv fn is_named(f: Fields, d: [u8], name: [u8]) -> bool {
+    for row in f.rows {
+        if row.kind == .Connection {
+            let at = row.value.from.to_u64()
+            let to = row.value.to.to_u64()
+            while at < to {
+                let item = next_item(d, mut at, to)
+                if name.len() == item.to - item.from && same_name(name, item.of(d)) { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn same_name(a: [u8], b: [u8]) -> bool {
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+/// Writes the head for the service: an empty `host` keeps the visitor's, `append` adds with `push_field`.
+pub fn rewrite_request(
+    d: [u8],
+    fields: Fields,
+    request: Request,
+    host: [u8],
+    mut out: std.bytes.Bytes,
+    drop: [u8] -> bool,
+    append: (mut std.bytes.Bytes) -> (),
+) {
+    out.reserve(d.len() + 256)
+    out.push_bytes(request.method.of(d))
+    out.push_byte(' ')
+    let target = request.target.of(d)
+    if target.len() == 0 && request.options {
+        out.push_byte('*')
+    } else if target.len() == 0 || (target[0] != '/' && target[0] != '*') {
+        out.push_byte('/')
+    }
+    out.push_bytes(target)
+    out.push_str(if request.version == .Http11 { " HTTP/1.1\r\n" } else { " HTTP/1.0\r\n" })
+    push_field(mut out, "Host", if host.len() > 0 { host } else { request.host.of(d) })
+
+    let count = fields.rows.len()
+    let from: u64 = 0
+    let to: u64 = 0
+    for i in 0..count {
+        let row = fields.rows[i]
+        let line = row.name.from.to_u64()
+        let name = row.name.of(d)
+        let kept = match row.kind {
+            .Plain => !drop(name) && !(request.names_fields && is_named(fields, d, name))
+            .Upgrade => request.upgrade
+            .Host | .Connection | .Hop | .Framing => false
+        }
+        if kept {
+            if to != line {
+                out.push_bytes(d[from..to])
+                from = line
+            }
+            to = if i + 1 < count { fields.rows[i + 1].name.from.to_u64() } else { d.len() - 2 }
+        }
+    }
+    out.push_bytes(d[from..to])
+
+    match request.framing {
+        .Length(bytes) => {
+            out.push_str("Content-Length: ")
+            out.push_u64(bytes)
+            out.push_str("\r\n")
+        }
+        .Chunked => out.push_str("Transfer-Encoding: chunked\r\n")
+        .Empty | .UntilClose => {}
+    }
+    if request.upgrade {
+        out.push_str("Connection: Upgrade\r\n")
+    } else if request.version == .Http10 && request.keep_alive {
+        out.push_str("Connection: keep-alive\r\n")
+    }
+    append(mut out)
+    out.push_str("\r\n")
+}
+
+/// The one label in front of `domain`, in the visitor's own letter case.
+pub fn label_under(host: [u8], domain: [u8]) -> Option<[u8]> from { host } {
+    let end = std.bytes.find_byte(host, 0, host.len(), ':')
+    if end < host.len() && !is_port(host[end + 1..]) { return .None }
+    let dot = std.bytes.find_byte(host, 0, end, '.')
+    if domain.len() == 0 || dot == 0 || dot > 63 || dot == end { return .None }
+    let rest = host[dot + 1..end]
+    if rest.len() != domain.len() || !same_name(rest, domain) { return .None }
+    if host[0] == '-' || host[dot - 1] == '-' { return .None }
+    for i in 0..dot {
+        if !is_alnum(host[i]) && host[i] != '-' { return .None }
+    }
+    .Some(host[0..dot])
+}
+
+priv fn is_port(d: [u8]) -> bool {
+    if d.len() == 0 || d.len() > 5 { return false }
+    let port: u64 = 0
+    for c in d {
+        if c < '0' || c > '9' { return false }
+        port = port * 10 + (c - '0').to_u64()
+    }
+    port <= 65535
+}
+
+pub fn reason(status: u16) -> str {
+    match status {
+        200 => "OK"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        408 => "Request Timeout"
+        413 => "Content Too Large"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        _ => "Status"
+    }
+}
+
+pub struct Reply {
+    pub status: u16
+    pub content_type: str = "text/html; charset=utf-8"
+    /// The `WWW-Authenticate` value, left out when empty.
+    pub challenge: str = ""
+    /// Leaves the body out, as an answer to `HEAD` must.
+    pub is_head: bool = false
+}
+
+/// A complete answer, after which the connection closes.
+pub fn write_reply(mut out: std.bytes.Bytes, reply: Reply, body: [u8]) {
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(reply.status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason(reply.status))
+    out.push_str("\r\n")
+    push_field(mut out, "Content-Type", reply.content_type)
+    out.push_str("Content-Length: ")
+    out.push_u64(body.len())
+    out.push_str("\r\n")
+    if reply.challenge.len() > 0 { push_field(mut out, "WWW-Authenticate", reply.challenge) }
+    out.push_str("Connection: close\r\n\r\n")
+    if !reply.is_head { out.push_bytes(body) }
+}
+
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str) {
+    let d: [u8] = text
+    for c in d {
+        match c {
+            '<' => out.push_str("&lt;")
+            '>' => out.push_str("&gt;")
+            '&' => out.push_str("&amp;")
+            '"' => out.push_str("&quot;")
+            _ => out.push_byte(c)
+        }
+    }
+}
+
+/// `write_reply` with a short HTML page that says `message`.
+pub fn write_page(mut out: std.bytes.Bytes, reply: Reply, message: str) {
+    let page = std.bytes.Bytes.with_capacity(512)
+    page.push_str("<!doctype html>\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>")
+    page.push_u64(reply.status.to_u64())
+    page.push_byte(' ')
+    page.push_str(reason(reply.status))
+    page.push_str("</title>\n<body style=\"font:16px system-ui;max-width:36em;margin:15vh auto;padding:0 1em\">\n<h1>")
+    page.push_u64(reply.status.to_u64())
+    page.push_byte(' ')
+    page.push_str(reason(reply.status))
+    page.push_str("</h1>\n<p>")
+    push_escaped(mut page, message)
+    page.push_str("</p>\n")
+    write_reply(mut out, reply, page)
+}

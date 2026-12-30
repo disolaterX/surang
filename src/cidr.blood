@@ -1,0 +1,94 @@
+namespace surang.cidr
+
+@derive(Copy, Eq)
+pub struct Block {
+    priv v4: bool
+    priv hi: u64
+    priv lo: u64
+    priv bits: u64
+}
+
+@derive(Copy, Eq)
+pub struct BadCidr {}
+
+@derive(Copy)
+priv struct Address {
+    v4: bool
+    hi: u64
+    lo: u64
+}
+
+priv const MAPPED: u64 = 0xffff_0000_0000
+
+priv fn mapped(hi: u64, lo: u64) -> bool {
+    hi == 0 && (lo >> 32) == 0xffff
+}
+
+priv fn unify(ip: std.sys.IpAddr) -> Address {
+    match ip {
+        .V4(a) => Address { v4: true, hi: 0, lo: MAPPED | a.addr.to_u64() },
+        .V6(a) => Address { v4: mapped(a.hi, a.lo), hi: a.hi, lo: a.lo },
+    }
+}
+
+priv fn mask(bits: u64) -> u64 {
+    if bits == 0 { return 0 }
+    if bits >= 64 { return std.u64.MAX }
+    std.u64.MAX << (64 - bits)
+}
+
+priv fn low_mask(bits: u64) -> u64 {
+    if bits <= 64 { 0 } else { mask(bits - 64) }
+}
+
+priv fn parse_bits(text: [u8], most: u64) -> u64 fails { BadCidr } {
+    if text.len() == 0 || text.len() > 3 { fail BadCidr {} }
+    let bits: u64 = 0
+    for c in text {
+        if c < '0' || c > '9' { fail BadCidr {} }
+        bits = bits * 10 + (c - '0').to_u64()
+    }
+    if bits > most || (text.len() > 1 && text[0] == '0') { fail BadCidr {} }
+    bits
+}
+
+/// Reads one address or one CIDR block. Bits after the prefix are ignored.
+pub fn parse(text: str) -> Block fails { BadCidr } {
+    let raw: [u8] = text
+    let slash = raw.find_byte(0, raw.len(), '/')
+    let ip = std.sys.IpAddr.parse_bytes(raw[0..slash]) catch {
+        std.Malformed { .. } => fail BadCidr {}
+    }
+    let short = ip is .V4(_)
+    let most: u64 = if short { 32 } else { 128 }
+    let bits = if slash == raw.len() { most } else { parse_bits(raw[slash + 1..], most)? }
+    if short { bits += 96 }
+    let a = unify(ip)
+    Block { v4: a.v4 && bits >= 96, hi: a.hi & mask(bits), lo: a.lo & low_mask(bits), bits }
+}
+
+pub fn parse_all(texts: [str]) -> Vec<Block> fails { BadCidr } {
+    let blocks: Vec<Block> = Vec.with_capacity(texts.len())
+    for text in texts {
+        blocks.push(parse(text)?)
+    }
+    blocks
+}
+
+priv fn holds(b: Block, a: Address) -> bool {
+    b.v4 == a.v4 && (a.hi & mask(b.bits)) == b.hi && (a.lo & low_mask(b.bits)) == b.lo
+}
+
+pub fn Block.contains(b: Block, ip: std.sys.IpAddr) -> bool {
+    holds(b, unify(ip))
+}
+
+/// Whether a visitor may enter. An empty list lets everyone in.
+pub fn allows(blocks: [Block], ip: std.sys.IpAddr) -> bool {
+    if blocks.len() == 0 { return true }
+    let a = unify(ip)
+    for b in blocks {
+        if holds(b, a) { return true }
+    }
+    false
+}

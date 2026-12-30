@@ -1,0 +1,122 @@
+namespace surang.auth
+
+priv const TOKEN: str = "0123456789abcdef0123456789abcdef"
+priv const SESSION_HEX: str = "000102030405060708090a0b0c0d0e0f"
+
+priv fn counting(len: u64) -> Vec<u8> {
+    [i.to_u8() for i in 0..len]
+}
+
+priv fn basic(plain: str) -> str {
+    let coded = std.enc.base64_str(plain, .Standard)
+    "Basic $coded"
+}
+
+test "proofs equal HMAC-SHA256 computed elsewhere" {
+    assert login_proof(TOKEN, counting(32), counting(16)) == "e93b5e5d12c534bb2be4c8da743959b5f8b616eb6f31196ba21f46668a50811e"
+    assert reach_proof(TOKEN, counting(32), "db") == "d39398cd759179be3747d7c5c2d9a3f9e71e7e34a1636fbbf244a9c9136e5496"
+}
+
+test "a login proof holds only for its token, challenge and session" {
+    let challenge = counting(32)
+    let proof = login_proof(TOKEN, challenge, counting(16))
+    assert login_ok(TOKEN, challenge, SESSION_HEX, proof)
+    assert !login_ok("1123456789abcdef0123456789abcdef", challenge, SESSION_HEX, proof)
+    assert !login_ok(TOKEN, challenge, "100102030405060708090a0b0c0d0e0f", proof)
+    challenge[31] ^= 1
+    assert !login_ok(TOKEN, challenge, SESSION_HEX, proof)
+}
+
+test "a reach proof holds only for its key, challenge and name, and is no login proof" {
+    let challenge = counting(32)
+    let proof = reach_proof(TOKEN, challenge, "db")
+    assert reach_ok(TOKEN, challenge, "db", proof)
+    assert !reach_ok(TOKEN, challenge, "dc", proof)
+    assert !reach_ok("1123456789abcdef0123456789abcdef", challenge, "db", proof)
+    assert !login_ok(TOKEN, challenge, SESSION_HEX, proof)
+    challenge[0] ^= 1
+    assert !reach_ok(TOKEN, challenge, "db", proof)
+}
+
+test "malformed proofs, sessions and challenges are refused without a trap" {
+    let challenge = counting(32)
+    let proof = login_proof(TOKEN, challenge, counting(16))
+    for bad in ["", "00", "zz", proof[0..63].clone(), "${proof}00", "é"] {
+        assert !login_ok(TOKEN, challenge, SESSION_HEX, bad)
+        assert !login_ok(TOKEN, challenge, bad, proof)
+        assert !reach_ok(TOKEN, challenge, "db", bad)
+    }
+    assert !login_ok(TOKEN, challenge, "zz0102030405060708090a0b0c0d0e0f", proof)
+    assert !login_ok(TOKEN, [], SESSION_HEX, proof)
+    assert !reach_ok(TOKEN, [], "db", reach_proof(TOKEN, [], "db"))
+}
+
+test "basic credentials must match whole" {
+    let login = "ann:correct horse"
+    assert basic_ok(basic(login), login)
+    assert basic_ok(b"bAsIc  YW5uOmNvcnJlY3QgaG9yc2U= ", login)
+    assert !basic_ok(basic("ann:correct hors"), login)
+    assert !basic_ok(basic("ann:correct horsee"), login)
+    assert !basic_ok(basic("bob:correct horse"), login)
+    assert !basic_ok(basic(""), login)
+}
+
+test "malformed basic headers are refused without a trap" {
+    let login = "ann:correct horse"
+    let long = std.bytes.Bytes.new()
+    long.push_str("Basic ")
+    for _ in 0..2000u64 {
+        long.push_byte('A')
+    }
+    assert !basic_ok(b"", login)
+    assert !basic_ok(b"Basic", login)
+    assert !basic_ok(b"Basic ", login)
+    assert !basic_ok(b"Basic      ", login)
+    assert !basic_ok(b"Basic ****", login)
+    assert !basic_ok(b"Basic YW5", login)
+    assert !basic_ok(b"Bearer YW5uOmNvcnJlY3QgaG9yc2U=", login)
+    assert !basic_ok(long.view_range(0, 1024), login)
+    assert !basic_ok(long, login)
+}
+
+test "an empty login lets nobody in" {
+    assert !basic_ok(b"Basic ", "")
+    assert !basic_ok(b"Basic   ", "")
+    assert !basic_ok(basic(""), "")
+    assert !basic_ok(basic("a:12345678"), "")
+}
+
+test "the longest allowed login still works" {
+    let login = "u:"
+    for _ in 0..510u64 {
+        login.push("p")
+    }
+    assert login_flaw(login) == .None
+    assert basic_ok(basic(login), login)
+    login.push("p")
+    assert login_flaw(login).is_some()
+}
+
+test "short or unclean tokens are flawed" {
+    assert token_flaw(TOKEN) == .None
+    assert token_flaw(TOKEN[0..31]).is_some()
+    assert token_flaw("0123456789abcdef0123456789abcdef\n").is_some()
+    assert token_flaw("0123456789abcdef 0123456789abcdef").is_some()
+    assert token_flaw("éééééééééééééééé").is_some()
+}
+
+test "a login needs a user and eight characters of password" {
+    assert login_flaw("ann:12345678") == .None
+    assert login_flaw("ann:1234:678") == .None
+    for bad in ["", ":", "ann", ":12345678", "ann:1234567", "ann:12345678\n"] {
+        assert login_flaw(bad).is_some()
+    }
+}
+
+test "random headers never trap" {
+    verify.property(seed: 31, trials: 300) { mut t =>
+        let raw = std.bytes.of_str("Basic ")
+        raw.append_move(t.bytes(64))
+        !basic_ok(raw, "ann:correct horse") && !basic_ok(t.bytes(64), "ann:correct horse")
+    }
+}

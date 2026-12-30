@@ -1,0 +1,99 @@
+namespace surang.flow
+
+pub const WINDOW: u64 = 65536
+pub const MAX_WINDOW: u64 = 4_194_304
+pub const POOL: u64 = 67_108_864
+pub const LINK_LIMIT: u64 = 262_144
+
+priv const KEEPS_UP: u64 = 250_000_000
+
+/// Bytes that windows of all streams together may grow by.
+pub struct Pool {
+    priv free: u64
+}
+
+pub fn Pool.new(bytes: u64) -> Pool { Pool { free: bytes } }
+
+pub fn Pool.free_bytes(p: Pool) -> u64 { p.free }
+
+/// One side of a stream: what it may send, and what the peer may still send to it.
+pub struct Flow {
+    priv id: u32
+    priv credit: u64
+    priv window: u64
+    priv budget: u64
+    priv owed: u64
+    priv grown: u64
+    priv returned_at: u64
+    priv ended: bool
+}
+
+pub fn Flow.new(id: u32) -> Flow {
+    Flow { id, credit: WINDOW, window: WINDOW, budget: WINDOW, owed: 0, grown: 0, returned_at: 0, ended: false }
+}
+
+/// Bytes `send` would take now, with `queued` bytes waiting on the link: at most one frame.
+pub fn Flow.room(f: Flow, queued: u64) -> u64 {
+    if queued >= LINK_LIMIT { return 0 }
+    std.num.min(f.credit, surang.wire.MAX_DATA)
+}
+
+/// Appends what credit and the link allow and answers how many bytes it took. `queued` includes what `out` holds.
+pub fn Flow.send(mut f: Flow, data: [u8], queued: u64, mut out: std.bytes.Bytes) -> u64 {
+    let sent: u64 = 0
+    let waiting = queued
+    while sent < data.len() {
+        let size = std.num.min(f.room(waiting), data.len() - sent)
+        if size == 0 { break }
+        surang.wire.push_data(mut out, f.id, data[sent..sent + size])
+        f.credit -= size
+        sent += size
+        waiting += size + surang.wire.HEAD
+    }
+    sent
+}
+
+/// Takes a `Credit` frame from the peer.
+pub fn Flow.credited(mut f: Flow, bytes: u32) fails { surang.wire.BadFrame } {
+    let more = bytes.to_u64()
+    if more == 0 || more > MAX_WINDOW - f.credit { fail surang.wire.BadFrame {} }
+    f.credit += more
+}
+
+/// Counts the body of a `Data` frame from the peer.
+pub fn Flow.received(mut f: Flow, bytes: u64) fails { surang.wire.BadFrame } {
+    if f.ended || bytes > f.budget { fail surang.wire.BadFrame {} }
+    f.budget -= bytes
+}
+
+/// Bytes received that have not left the local socket yet.
+pub fn Flow.held(f: Flow) -> u64 { f.window - f.budget - f.owed }
+
+/// The peer sent `End`: no more credit goes back to it.
+pub fn Flow.peer_ended(mut f: Flow) { f.ended = true }
+
+/// Counts bytes that left the local socket. Half a window of them returns credit, and doubles a fast reader's window.
+pub fn Flow.drained(mut f: Flow, bytes: u64, now: u64, mut pool: Pool, mut out: std.bytes.Bytes) {
+    f.owed += std.num.min(bytes, f.held())
+    if f.ended || f.owed * 2 < f.window { return }
+    let quick = f.returned_at != 0 && now - std.num.min(f.returned_at, now) <= KEEPS_UP
+    let extra = std.num.min(f.window, MAX_WINDOW - f.window)
+    let grant = f.owed
+    if quick && f.held() * 4 <= f.window && extra <= pool.free {
+        pool.free -= extra
+        f.grown += extra
+        f.window += extra
+        grant += extra
+    }
+    f.budget += grant
+    f.owed = 0
+    f.returned_at = now
+    surang.wire.push_credit(mut out, f.id, grant.to_u32())
+}
+
+/// Gives the growth back to the pool. Call it when the stream is over; a second call does nothing.
+pub fn Flow.release(mut f: Flow, mut pool: Pool) {
+    pool.free += f.grown
+    f.grown = 0
+    f.ended = true
+}

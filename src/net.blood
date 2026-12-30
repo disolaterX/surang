@@ -1,0 +1,594 @@
+namespace surang.net
+
+const READ_CHUNK: u64 = 65536
+const SEAL_CHUNK: u64 = 65536
+const COMPACT_AT: u64 = 262144
+const KEEP_CAPACITY: u64 = 16384
+const PACKET_BUFFER: i32 = 2097152
+const PACKET_RETRIES: u64 = 16
+const SEED_IGNORED_BY_AWS_LC: [u8; 32] = [0; 32]
+pub const MAX_PACKET: u64 = 65507
+
+@derive(Copy, Eq, Show)
+priv enum Stage {
+    Plain
+    Shaking
+    Secure
+    Finished
+}
+
+pub struct Sock {
+    pub fd: i32 = -1
+    pub rx: std.bytes.Bytes
+    pub tx: std.bytes.Bytes
+    pub opening: bool = false
+    pub ended: bool = false
+    pub broken: bool = false
+    pub finishing: bool = false
+    pub shut: bool = false
+    pub untrusted: bool = false
+    priv gen: u32 = 0
+    priv sent: u64 = 0
+    priv dialing: bool = false
+    priv can_read: bool = false
+    priv can_write: bool = false
+    priv held: bool = false
+    priv queued: bool = false
+    priv stage: Stage = .Plain
+    priv sealed_in: std.bytes.Bytes
+    priv sealed_out: std.bytes.Bytes
+    priv sealed_sent: u64 = 0
+}
+
+/// Every socket of one process, addressed by slot. A slot may be reused after `close`.
+pub struct Loop {
+    pub slots: Vec<Sock>
+    priv poll: std.sys.Poller
+    priv shields: Vec<Option<tls.Conn>>
+    priv identity: Option<tls.Server>
+    priv trust: Option<Trust>
+    priv vacant: Vec<u64>
+    priv events: Vec<std.sys.PollEvent>
+    priv queue: std.VecDeque<u64>
+}
+
+@derive(Show)
+pub struct BadIdentity {
+    pub why: str
+}
+
+priv struct Trust {
+    name: tls.ServerName
+    roots: std.sync.Shared<tls.TrustStore>
+}
+
+priv fn blank() -> Sock {
+    Sock { rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), sealed_in: std.bytes.Bytes.new(), sealed_out: std.bytes.Bytes.new() }
+}
+
+pub fn Loop.open() -> Loop needs { std.sys.Poll } fails { std.sys.IoError } {
+    Loop {
+        slots: [],
+        poll: std.sys.Poll.open()?,
+        shields: Vec.new_linear<Option<tls.Conn>>(),
+        identity: .None,
+        trust: .None,
+        vacant: [],
+        events: [],
+        queue: std.VecDeque.new(),
+    }
+}
+
+pub fn Loop.shutdown(move l: Loop) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    for i in 0..l.slots.len() { l.close(i) }
+    std.sys.Poll.close(mut l.poll) ?? ()
+    let Loop { shields, identity, trust, .. } = move l
+    forget(move trust)
+    for s in move shields { release(move s) }
+    if move identity is .Some(s) { tls.Tls.close_server(move s) }
+}
+
+priv fn release(move shield: Option<tls.Conn>) needs { tls.Tls } {
+    if move shield is .Some(c) { tls.Tls.close(move c) }
+}
+
+priv fn forget(move trust: Option<Trust>) {
+    if move trust is .Some(t) {
+        let Trust { roots, .. } = move t
+        std.sync.Shared.release(move roots)
+    }
+}
+
+/// Every secure `dial` accepts only a peer that proves it is `name` through one of `roots`.
+pub fn Loop.trust(mut l: Loop, move name: tls.ServerName, move roots: tls.TrustStore) {
+    forget(std.mem.replace(mut l.trust, .Some(Trust { name: move name, roots: std.sync.Shared.new(move roots) })))
+}
+
+/// Makes `chain` and `key` (PEM) the certificate of every secure door; connections already open keep theirs.
+pub fn Loop.identify(mut l: Loop, chain: [u8], key: [u8], name: str) needs { tls.Tls } fails { BadIdentity } {
+    let config = try {
+        let id = tls.ServerIdentity.from_pem(chain, key, [name.clone()])?
+        let ids = Vec.new_linear<tls.ServerIdentity>()
+        ids.push_linear(move id)
+        tls.ServerConfig { identities: move ids, fallback: .Some(0) }
+    } catch { e => fail BadIdentity { why: "${std.text.show(e)}" } }
+    let server = try { tls.Tls.open_server(move config)? } catch { _ => fail BadIdentity { why: "the certificate or key was refused" } }
+    let old = std.mem.replace(mut l.identity, .Some(move server))
+    if move old is .Some(s) { tls.Tls.close_server(move s) }
+}
+
+priv fn close_raw(fd: i32) needs { std.sys.Net } {
+    let owned = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move owned)
+}
+
+priv fn adopt(mut l: Loop, fd: i32, dialing: bool, stage: Stage, move shield: Option<tls.Conn>) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let i = l.vacant.pop() ?? {
+        l.slots.push(blank())
+        l.shields.push_linear(.None)
+        l.slots.len() - 1
+    }
+    let gen = (l.slots[i].gen + 1) & 0x3fff_ffff
+    let queued = l.slots[i].queued
+    l.slots[i] = Sock { fd, gen, queued, dialing, stage, opening: dialing || stage == .Shaking, ..blank() }
+    release(std.mem.replace(mut l.shields[i], move shield))
+    let token = std.sys.Token { raw: (gen.to_u64() << 32) | i }
+    let interest = std.sys.Interest.of(.Readable).with(.Writable).with(.Edge)
+    try { std.sys.Poll.register(mut l.poll, fd, token, interest)? } catch {
+        e => {
+            close_raw(fd)
+            l.slots[i].fd = -1
+            release(std.mem.replace(mut l.shields[i], .None))
+            l.vacant.push(i)
+            fail e
+        }
+    }
+    i
+}
+
+priv fn unblocked(move fd: std.os.Fd) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fault: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        .None
+    } catch { e => .Some(e) }
+    let raw = std.os.into_raw(move fd)
+    if fault is .Some(e) {
+        close_raw(raw)
+        fail e
+    }
+    raw
+}
+
+pub fn Loop.listen(mut l: Loop, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let raw = unblocked(std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1024 })?)?
+    adopt(mut l, raw, false, .Plain, .None)?
+}
+
+/// The next waiting connection, or `None` once the door is drained. A secure one is `opening` until its handshake ends.
+pub fn Loop.accept(mut l: Loop, door: u64, secure: bool) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    while l.slots[door].can_read {
+        let d = std.os.from_raw(l.slots[door].fd)
+        let got: Result<i32, std.sys.IoError> = try {
+            let peer = std.sys.Net.accept_nonblocking(d)?
+            .Ok(std.os.into_raw(move peer))
+        } catch { e => .Err(e) }
+        let _ = std.os.into_raw(move d)
+        match got {
+            .Ok(raw) => if admit(mut l, raw, secure) is .Some(i) { return .Some(i) }
+            .Err(e) => match e.kind {
+                .Other(code) if code == std.os.ECONNABORTED => {}
+                _ => { l.slots[door].can_read = false }
+            }
+        }
+    }
+    .None
+}
+
+priv fn admit(mut l: Loop, raw: i32, secure: bool) -> Option<u64> needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !secure { return (try adopt(mut l, raw, false, .Plain, .None)).ok() }
+    let shield: Option<tls.Conn> = match l.identity {
+        .Some(server) => (try tls.Tls.accept(server, SEED_IGNORED_BY_AWS_LC)).ok()
+        .None => .None
+    }
+    if shield is .None {
+        release(move shield)
+        close_raw(raw)
+        return .None
+    }
+    (try adopt(mut l, raw, false, .Shaking, move shield)).ok()
+}
+
+/// Starts a connection; it is `opening` until it, and its handshake when `secure`, succeeded.
+pub fn Loop.dial(mut l: Loop, addr: std.sys.SocketAddr, secure: bool, now: std.time.Timestamp) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let shield: Option<tls.Conn> = match l.trust {
+        .Some(t) if secure => (try tls.Tls.open_client(t.name, t.roots, [], [], SEED_IGNORED_BY_AWS_LC, now)).ok()
+        _ => .None
+    }
+    let stage: Stage = if secure { .Shaking } else { .Plain }
+    if secure && shield is .None {
+        release(move shield)
+        fail std.sys.io(.Invalid, "TLS")
+    }
+    let started: Result<(i32, bool), std.sys.IoError> = try {
+        match move std.sys.Net.connect_start(addr)? {
+            .Connected { fd } => .Ok((std.os.into_raw(move fd), false))
+            .InProgress { fd } => .Ok((std.os.into_raw(move fd), true))
+        }
+    } catch { e => .Err(e) }
+    match started {
+        .Ok((raw, dialing)) => adopt(mut l, raw, dialing, stage, move shield)?
+        .Err(e) => {
+            release(move shield)
+            fail e
+        }
+    }
+}
+
+priv fn widen(fd: std.os.Fd) needs { std.os.Libc } {
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_RCVBUF, PACKET_BUFFER) ?? ()
+    std.os.set_option(fd, std.os.SOL_SOCKET, std.os.SO_SNDBUF, PACKET_BUFFER) ?? ()
+}
+
+/// A datagram socket bound to `addr`; it hears from anyone.
+pub fn Loop.bind_packets(mut l: Loop, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    let fd = std.sys.bind_udp(addr)?
+    widen(fd)
+    adopt(mut l, unblocked(move fd)?, false, .Plain, .None)?
+}
+
+/// A datagram socket that only talks to `addr`.
+pub fn Loop.dial_packets(mut l: Loop, addr: std.sys.SocketAddr) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    let fd = std.sys.dial_udp(addr)?
+    widen(fd)
+    adopt(mut l, unblocked(move fd)?, false, .Plain, .None)?
+}
+
+/// Appends the next datagram to `into` and answers its sender, or `None` once the socket is drained.
+pub fn Loop.receive(mut l: Loop, i: u64, mut into: std.bytes.Bytes) -> Option<std.sys.SocketAddr> needs { std.sys.Net } {
+    if !l.slots[i].can_read || l.slots[i].fd < 0 { return .None }
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let from: Option<std.sys.SocketAddr> = .None
+    for _ in 0..PACKET_RETRIES {
+        try {
+            from = .Some(std.sys.Net.recv_from(fd, mut into, MAX_PACKET)?.addr)
+            break
+        } catch {
+            e => if e.kind is .WouldBlock {
+                l.slots[i].can_read = false
+                break
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    from
+}
+
+/// Sends one datagram, to `to` or to the address that was dialed; false when it was dropped.
+pub fn Loop.send(l: Loop, i: u64, to: Option<std.sys.SocketAddr>, bytes: [u8]) -> bool needs { std.sys.Net, std.os.Libc } {
+    if l.slots[i].fd < 0 { return false }
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let sent = try {
+        match to {
+            .Some(addr) => { let _ = std.sys.Net.send_to(fd, addr, bytes)? }
+            .None => if bytes.len == 0 { let _ = std.os.Libc.write(l.slots[i].fd, bytes)? } else { std.sys.Net.send(fd, bytes)? }
+        }
+        true
+    } catch { std.sys.IoError { .. } | std.os.Errno { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+pub fn Loop.port(l: Loop, i: u64) -> u16 needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let port = std.sys.Net.local_port(fd) ?? 0
+    let _ = std.os.into_raw(move fd)
+    port
+}
+
+/// The address at the other end, when it is IPv4.
+pub fn Loop.peer(l: Loop, i: u64) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let ip: Option<std.sys.IpAddr> = try { .Some(.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?))) } catch { std.os.Errno { .. } => .None }
+    let _ = std.os.into_raw(move fd)
+    ip
+}
+
+/// Queues slot `i` to come out of `next` again.
+pub fn Loop.touch(mut l: Loop, i: u64) {
+    if l.slots[i].queued { return }
+    l.slots[i].queued = true
+    l.queue.push_back(i)
+}
+
+pub fn Loop.next(mut l: Loop) -> Option<u64> {
+    while l.queue.pop_front() is .Some(i) {
+        l.slots[i].queued = false
+        if l.slots[i].fd >= 0 { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Loop.is_open(l: Loop, i: u64) -> bool { i < l.slots.len() && l.slots[i].fd >= 0 }
+
+/// A number that differs between two connections that used the same slot.
+pub fn Loop.generation(l: Loop, i: u64) -> u32 { l.slots[i].gen }
+
+/// Whether `fill`, `accept` or `receive` could give more right now.
+pub fn Loop.has_more(l: Loop, i: u64) -> bool { l.slots[i].held || (l.slots[i].can_read && !l.slots[i].ended) }
+
+/// Bytes accepted for sending that the system has not taken yet.
+pub fn Loop.backlog(l: Loop, i: u64) -> u64 {
+    l.slots[i].tx.len() - l.slots[i].sent + l.slots[i].sealed_out.len() - l.slots[i].sealed_sent
+}
+
+/// Waits for sockets and queues every slot that became ready; a slot still `opening` stays back.
+pub fn Loop.wait(mut l: Loop, max_ns: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let timeout: u64 = if l.queue.len() > 0 { 0 } else { max_ns }
+    let events = std.mem.take(mut l.events)
+    let _ = std.sys.Poll.wait(mut l.poll, mut events, .Some(timeout))?
+    for ev in events {
+        let i = ev.token.raw & 0xffff_ffff
+        let gen = (ev.token.raw >> 32).to_u32()
+        if i >= l.slots.len() || l.slots[i].gen != gen || l.slots[i].fd < 0 { continue }
+        let over = ev.hangup || ev.error
+        if ev.readable || over { l.slots[i].can_read = true }
+        if ev.writable || over {
+            if l.slots[i].dialing { finish_dial(mut l, i) }
+            l.slots[i].can_write = true
+        }
+        if l.slots[i].dialing { continue }
+        if l.slots[i].stage == .Shaking && !l.slots[i].broken { shake(mut l, i) }
+        if !l.slots[i].opening { l.touch(i) }
+    }
+    l.events = move events
+}
+
+priv fn finish_dial(mut l: Loop, i: u64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let ok = try {
+        std.sys.Net.connect_finish(fd)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    l.slots[i].dialing = false
+    if !ok { break_off(mut l, i) } else if l.slots[i].stage == .Plain { l.slots[i].opening = false }
+}
+
+priv fn break_off(mut l: Loop, i: u64) {
+    l.slots[i].broken = true
+    l.slots[i].opening = false
+    l.slots[i].can_read = false
+    l.slots[i].can_write = false
+    l.slots[i].held = false
+}
+
+/// Reads once into the plain or the sealed buffer; false when nothing arrived.
+priv fn pull(mut l: Loop, i: u64, sealed: bool, want: u64) -> bool needs { std.sys.Net } {
+    if !l.slots[i].can_read || l.slots[i].ended { return false }
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let got: Result<u64, std.sys.IoError> = try {
+        .Ok(if sealed { std.sys.Net.recv_upto(fd, mut l.slots[i].sealed_in, want)? } else { std.sys.Net.recv_upto(fd, mut l.slots[i].rx, want)? })
+    } catch { e => .Err(e) }
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(0) => {
+            l.slots[i].ended = true
+            false
+        }
+        .Ok(_) => true
+        .Err(e) => match e.kind {
+            .WouldBlock => {
+                l.slots[i].can_read = false
+                false
+            }
+            .Other(code) if code == std.os.EINTR => true
+            _ => {
+                break_off(mut l, i)
+                false
+            }
+        }
+    }
+}
+
+/// Writes one buffer from `at`; answers how many bytes went out.
+priv fn push(mut l: Loop, i: u64, sealed: bool, from: u64) -> u64 needs { std.sys.Net } {
+    let at = from
+    let fd = std.os.from_raw(l.slots[i].fd)
+    let len = if sealed { l.slots[i].sealed_out.len() } else { l.slots[i].tx.len() }
+    let failed = false
+    while l.slots[i].can_write && at < len && !failed {
+        try {
+            at += if sealed { std.sys.Net.send_from(fd, l.slots[i].sealed_out, at)? } else { std.sys.Net.send_from(fd, l.slots[i].tx, at)? }
+        } catch {
+            e => match e.kind {
+                .WouldBlock => { l.slots[i].can_write = false }
+                .Other(code) if code == std.os.EINTR => {}
+                _ => { failed = true }
+            }
+        }
+    }
+    let _ = std.os.into_raw(move fd)
+    if failed { break_off(mut l, i) }
+    at - from
+}
+
+priv fn push_sealed(mut l: Loop, i: u64) needs { std.sys.Net } {
+    if l.slots[i].broken { return }
+    l.slots[i].sealed_sent += push(mut l, i, true, l.slots[i].sealed_sent)
+    if l.slots[i].sealed_sent == l.slots[i].sealed_out.len() {
+        l.slots[i].sealed_out.clear()
+        l.slots[i].sealed_sent = 0
+    }
+}
+
+priv fn step(mut l: Loop, i: u64) -> Result<tls.Step, tls.Error> needs { tls.Tls } {
+    let sealed_in = std.mem.replace(mut l.slots[i].sealed_in, std.bytes.Bytes.new())
+    let sealed_out = std.mem.replace(mut l.slots[i].sealed_out, std.bytes.Bytes.new())
+    let result: Result<tls.Step, tls.Error> = match l.shields[i] {
+        .Some(c) => sealed_in.with_vec { mut rx => sealed_out.with_vec { mut tx => try tls.Tls.step(c, mut rx, mut tx) } }
+        .None => .Err(tls.Error.Disabled)
+    }
+    l.slots[i].sealed_in = move sealed_in
+    l.slots[i].sealed_out = move sealed_out
+    result
+}
+
+priv fn shake(mut l: Loop, i: u64) needs { std.sys.Net, tls.Tls } {
+    loop {
+        let got = pull(mut l, i, true, READ_CHUNK)
+        if l.slots[i].broken { return }
+        match step(mut l, i) {
+            .Ok(.NeedMore) => {
+                push_sealed(mut l, i)
+                if l.slots[i].ended { break_off(mut l, i) }
+                if !got || l.slots[i].broken { return }
+            }
+            .Ok(_) => {
+                l.slots[i].stage = .Secure
+                l.slots[i].opening = false
+                l.slots[i].held = l.slots[i].sealed_in.len() > 0
+                push_sealed(mut l, i)
+                return
+            }
+            .Err(e) => {
+                push_sealed(mut l, i)
+                l.slots[i].untrusted = e is .Cert { .. }
+                break_off(mut l, i)
+                return
+            }
+        }
+    }
+}
+
+priv fn unseal(mut l: Loop, i: u64) -> Result<tls.Opened, tls.Error> needs { tls.Tls } {
+    let sealed_in = std.mem.replace(mut l.slots[i].sealed_in, std.bytes.Bytes.new())
+    let sealed_out = std.mem.replace(mut l.slots[i].sealed_out, std.bytes.Bytes.new())
+    let plain = std.mem.replace(mut l.slots[i].rx, std.bytes.Bytes.new())
+    let result: Result<tls.Opened, tls.Error> = match l.shields[i] {
+        .Some(c) => sealed_in.with_vec { mut rx => plain.with_vec { mut out => sealed_out.with_vec { mut tx => try tls.Tls.open_record(c, mut rx, mut out, mut tx) } } }
+        .None => .Err(tls.Error.Disabled)
+    }
+    l.slots[i].sealed_in = move sealed_in
+    l.slots[i].sealed_out = move sealed_out
+    l.slots[i].rx = move plain
+    result
+}
+
+/// Reads until `rx` holds `cap` bytes, the socket is drained or the peer ended.
+pub fn Loop.fill(mut l: Loop, i: u64, cap: u64) needs { std.sys.Net, tls.Tls } {
+    if l.slots[i].opening || l.slots[i].broken || l.slots[i].fd < 0 { return }
+    match l.slots[i].stage {
+        .Plain => while l.slots[i].rx.len() < cap && pull(mut l, i, false, std.num.min(READ_CHUNK, cap - l.slots[i].rx.len())) {}
+        .Finished => while pull(mut l, i, true, READ_CHUNK) { l.slots[i].sealed_in.clear() }
+        .Shaking => {}
+        .Secure => fill_secure(mut l, i, cap)
+    }
+}
+
+priv fn fill_secure(mut l: Loop, i: u64, cap: u64) needs { std.sys.Net, tls.Tls } {
+    let over = false
+    while l.slots[i].rx.len() < cap {
+        match unseal(mut l, i) {
+            .Ok(.Data) | .Ok(.Handled) => {}
+            .Ok(.NeedMore) => {
+                l.slots[i].held = false
+                if !pull(mut l, i, true, READ_CHUNK) { break }
+            }
+            .Ok(.PeerClosed) => {
+                over = true
+                break
+            }
+            .Err(_) => {
+                push_sealed(mut l, i)
+                break_off(mut l, i)
+                return
+            }
+        }
+    }
+    if l.slots[i].broken { return }
+    l.slots[i].held = !over && l.slots[i].rx.len() >= cap && l.slots[i].sealed_in.len() > 0
+    if over { l.slots[i].ended = true }
+    if l.slots[i].sealed_out.len() > 0 { push_sealed(mut l, i) }
+}
+
+/// Writes queued bytes until the socket is full; answers how many bytes of `tx` are done with.
+pub fn Loop.flush(mut l: Loop, i: u64) -> u64 needs { std.sys.Net, tls.Tls } {
+    if l.slots[i].opening || l.slots[i].broken || l.slots[i].fd < 0 { return 0 }
+    let before = l.slots[i].sent
+    match l.slots[i].stage {
+        .Plain => { l.slots[i].sent += push(mut l, i, false, l.slots[i].sent) }
+        .Secure => flush_secure(mut l, i)
+        .Shaking | .Finished => push_sealed(mut l, i)
+    }
+    let done = l.slots[i].sent - before
+    if l.slots[i].broken { return done }
+    if l.slots[i].sent == l.slots[i].tx.len() {
+        l.slots[i].tx.clear()
+        l.slots[i].sent = 0
+        if l.slots[i].finishing && !l.slots[i].shut { finish(mut l, i) }
+    } else if l.slots[i].sent >= COMPACT_AT {
+        l.slots[i].tx.consume(l.slots[i].sent)
+        l.slots[i].sent = 0
+    }
+    done
+}
+
+priv fn flush_secure(mut l: Loop, i: u64) needs { std.sys.Net, tls.Tls } {
+    push_sealed(mut l, i)
+    while l.slots[i].can_write && !l.slots[i].broken && l.slots[i].sealed_out.len() == 0 && l.slots[i].sent < l.slots[i].tx.len() {
+        let from = l.slots[i].sent
+        let to = std.num.min(l.slots[i].tx.len(), from + SEAL_CHUNK)
+        let sealed_out = std.mem.replace(mut l.slots[i].sealed_out, std.bytes.Bytes.new())
+        let ok = match l.shields[i] {
+            .Some(c) => sealed_out.with_vec { mut out => (try tls.Tls.seal_pair(c, l.slots[i].tx.view_of()[from..to], [], mut out)).is_ok() }
+            .None => false
+        }
+        l.slots[i].sealed_out = move sealed_out
+        if !ok {
+            break_off(mut l, i)
+            return
+        }
+        l.slots[i].sent = to
+        push_sealed(mut l, i)
+    }
+}
+
+/// Tells the peer that nothing follows. A secure connection also stops listening.
+priv fn finish(mut l: Loop, i: u64) needs { std.sys.Net, tls.Tls } {
+    if l.slots[i].stage == .Secure {
+        let shield = std.mem.replace(mut l.shields[i], .None)
+        if move shield is .Some(c) {
+            let sealed_out = std.mem.replace(mut l.slots[i].sealed_out, std.bytes.Bytes.new())
+            let _ = sealed_out.with_vec { mut out => tls.Tls.close_notify(move c, mut out) }
+            l.slots[i].sealed_out = move sealed_out
+        }
+        l.slots[i].stage = .Finished
+        l.slots[i].held = false
+        push_sealed(mut l, i)
+    }
+    if l.slots[i].broken || l.slots[i].sealed_out.len() > 0 { return }
+    let fd = std.os.from_raw(l.slots[i].fd)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
+    l.slots[i].shut = true
+}
+
+/// Gives back buffers that an idle connection does not need.
+pub fn Loop.rest(mut l: Loop, i: u64) {
+    if l.slots[i].rx.is_empty() && l.slots[i].rx.cap() > KEEP_CAPACITY { l.slots[i].rx = std.bytes.Bytes.new() }
+    if l.slots[i].tx.is_empty() && l.slots[i].tx.cap() > KEEP_CAPACITY { l.slots[i].tx = std.bytes.Bytes.new() }
+    if l.slots[i].sealed_in.is_empty() && l.slots[i].sealed_in.cap() > KEEP_CAPACITY { l.slots[i].sealed_in = std.bytes.Bytes.new() }
+    if l.slots[i].sealed_out.is_empty() && l.slots[i].sealed_out.cap() > KEEP_CAPACITY { l.slots[i].sealed_out = std.bytes.Bytes.new() }
+}
+
+pub fn Loop.close(mut l: Loop, i: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let fd = l.slots[i].fd
+    if fd < 0 { return }
+    std.sys.Poll.deregister(mut l.poll, fd) ?? ()
+    close_raw(fd)
+    let gen = l.slots[i].gen
+    let queued = l.slots[i].queued
+    l.slots[i] = Sock { gen, queued, ..blank() }
+    release(std.mem.replace(mut l.shields[i], .None))
+    l.vacant.push(i)
+}

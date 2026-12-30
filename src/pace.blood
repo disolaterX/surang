@@ -1,0 +1,89 @@
+namespace surang.pace
+
+pub const MIN_BURST: u64 = 65536
+/// Faster rates count as this one, 10 GB per second.
+pub const MAX_RATE: u64 = 10_000_000_000
+
+priv const SECOND: u64 = 1_000_000_000
+
+@derive(Copy, Eq)
+pub struct BadRate {}
+
+pub struct Pace {
+    priv rate: u64
+    priv burst: i64
+    priv step: i64
+    priv tokens: i64
+    priv carry: u64
+    priv at: u64
+}
+
+/// A full bucket. `rate` is bytes per second, 0 for no limit.
+pub fn Pace.new(rate: u64, now: u64) -> Pace {
+    let used = std.num.min(rate, MAX_RATE)
+    let burst = std.num.max(used / 4, MIN_BURST).to_i64()
+    let step = std.num.clamp(used / 50, 1, 16384).to_i64()
+    Pace { rate: used, burst, step, tokens: burst, carry: 0, at: now }
+}
+
+priv fn refill(mut p: Pace, now: u64) {
+    if now <= p.at { return }
+    let elapsed = now - p.at
+    p.at = now
+    let missing = (p.burst - p.tokens).to_u64()
+    if elapsed > missing * SECOND / p.rate {
+        p.tokens = p.burst
+        p.carry = 0
+        return
+    }
+    let gained = elapsed * p.rate + p.carry
+    p.tokens = std.num.min(p.tokens + (gained / SECOND).to_i64(), p.burst)
+    p.carry = gained % SECOND
+}
+
+/// Bytes that may pass now. It stays 0 until about 20 ms of traffic fits, so transfers are not cut into crumbs.
+pub fn Pace.allow(mut p: Pace, now: u64) -> u64 {
+    if p.rate == 0 { return std.u64.MAX }
+    refill(mut p, now)
+    if p.tokens < p.step { 0 } else { p.tokens.to_u64() }
+}
+
+/// Counts bytes that passed. Going over is allowed and is paid back by a longer wait.
+pub fn Pace.spend(mut p: Pace, bytes: u64) {
+    if p.rate == 0 { return }
+    let most = (p.tokens + p.burst).to_u64()
+    p.tokens -= std.num.min(bytes, most).to_i64()
+}
+
+/// Nanoseconds until `allow` answers more than 0, or 0 if it does now.
+pub fn Pace.wait(p: Pace, now: u64) -> u64 {
+    if p.rate == 0 || p.tokens >= p.step { return 0 }
+    let needed = (p.step - p.tokens).to_u64() * SECOND - p.carry
+    let whole = (needed + p.rate - 1) / p.rate
+    let passed = if now > p.at { now - p.at } else { 0 }
+    if passed >= whole { 0 } else { whole - passed }
+}
+
+priv fn unit(suffix: str) -> u64 fails { BadRate } {
+    match suffix {
+        "" | "B" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        _ => fail BadRate {},
+    }
+}
+
+/// Reads `800000`, `500KB`, `5MB` or `1GB` as bytes per second.
+pub fn parse(text: str) -> u64 fails { BadRate } {
+    let raw: [u8] = text
+    let digits: u64 = 0
+    while digits < raw.len() && raw[digits] >= '0' && raw[digits] <= '9' {
+        digits += 1
+    }
+    if digits == 0 { fail BadRate {} }
+    let scale = unit(text[digits..])?
+    let count = std.num.parse_u64(text[0..digits]) catch { _ => fail BadRate {} }
+    if count > std.u64.MAX / scale { fail BadRate {} }
+    count * scale
+}

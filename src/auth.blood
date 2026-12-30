@@ -1,0 +1,92 @@
+namespace surang.auth
+
+pub const MIN_TOKEN: u64 = 32
+pub const MIN_PASSWORD: u64 = 8
+pub const MAX_SECRET: u64 = 512
+pub const CHALLENGE_LEN: u64 = 32
+pub const SESSION_LEN: u64 = 16
+
+priv const MAX_HEADER: u64 = 1024
+
+priv fn mac(key: str, label: [u8], challenge: [u8], rest: [u8]) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(key)
+    m.update(label)
+    m.update(challenge)
+    m.update(rest)
+    m.finish()
+}
+
+priv fn matches(want: [u8; 32], proof: str) -> bool {
+    if proof.len() != 64 { return false }
+    let got: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(proof, mut got) catch {
+        std.Malformed { .. } => return false
+    }
+    std.crypto.ct_eq(got, want)
+}
+
+/// The hex proof for `Login`. `session` is the 16 raw bytes, not their hex.
+pub fn login_proof(token: str, challenge: [u8], session: [u8]) -> str {
+    std.enc.hex_32(mac(token, b"surang/1 login\0", challenge, session))
+}
+
+/// Checks the hex `session` and `proof` of a `Login`.
+pub fn login_ok(token: str, challenge: [u8], session: str, proof: str) -> bool {
+    if challenge.len() != CHALLENGE_LEN || session.len() != SESSION_LEN * 2 { return false }
+    let raw: [u8; 16] = [0; 16]
+    let _ = std.enc.hex_decode(session, mut raw) catch {
+        std.Malformed { .. } => return false
+    }
+    matches(mac(token, b"surang/1 login\0", challenge, raw), proof)
+}
+
+/// The hex proof for `Reaching`.
+pub fn reach_proof(key: str, challenge: [u8], name: str) -> str {
+    std.enc.hex_32(mac(key, b"surang/1 reach\0", challenge, name))
+}
+
+pub fn reach_ok(key: str, challenge: [u8], name: str, proof: str) -> bool {
+    if challenge.len() != CHALLENGE_LEN { return false }
+    matches(mac(key, b"surang/1 reach\0", challenge, name), proof)
+}
+
+/// Checks the value of an `Authorization` header against `USER:PASSWORD`. An empty `login` matches nothing.
+pub fn basic_ok(header: [u8], login: str) -> bool {
+    if login.is_empty() || header.len() < 7 || header.len() > MAX_HEADER { return false }
+    if !header.eq_ignore_ascii_case(0, 6, "basic ") { return false }
+    let coded = std.bytes.trim_ascii(header[6..])
+    let plain: [u8; 768] = [0; 768]
+    let size = std.enc.base64_decode_into(coded, .Standard, mut plain) catch {
+        std.Malformed { .. } => return false
+    }
+    std.crypto.ct_eq(plain[0..size], login)
+}
+
+priv fn visible(text: str) -> bool {
+    let raw: [u8] = text
+    for c in raw {
+        if c < '!' || c > '~' { return false }
+    }
+    true
+}
+
+/// What is wrong with a token or a private tunnel's key, if anything.
+pub fn token_flaw(token: str) -> Option<str> {
+    if token.len() < MIN_TOKEN { return .Some("must have at least 32 characters") }
+    if token.len() > MAX_SECRET { return .Some("must have at most 512 characters") }
+    if !visible(token) { return .Some("must be plain ASCII without spaces") }
+    .None
+}
+
+/// What is wrong with a `USER:PASSWORD`, if anything.
+pub fn login_flaw(login: str) -> Option<str> {
+    let raw: [u8] = login
+    let colon = raw.find_byte(0, raw.len(), ':')
+    if colon == 0 || colon == raw.len() { return .Some("must look like USER:PASSWORD") }
+    if raw.len() > MAX_SECRET { return .Some("must have at most 512 bytes") }
+    if raw.len() - colon - 1 < MIN_PASSWORD { return .Some("needs a password of at least 8 characters") }
+    for c in raw {
+        if c < ' ' || c == 127 { return .Some("must not hold control characters") }
+    }
+    .None
+}

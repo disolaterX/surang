@@ -1,0 +1,220 @@
+namespace surang.flow
+
+priv const FAST: u64 = 1_000_000
+
+priv fn zeros(len: u64) -> std.bytes.Bytes { std.bytes.Bytes.zeroed(len) }
+
+priv fn credit_in(out: std.bytes.Bytes) -> u64 fails { surang.wire.BadFrame } {
+    let total: u64 = 0
+    let at: u64 = 0
+    while surang.wire.next(out.view_of()[at..])? is .Some(h) {
+        let body = out.view_of()[at + surang.wire.HEAD..at + h.size()]
+        if surang.wire.decode(h, body)? is .Credit(n) { total += n.to_u64() }
+        at += h.size()
+    }
+    total
+}
+
+test "a sender stops at its credit and goes on when credit comes" {
+    let f = Flow.new(2)
+    let out = std.bytes.Bytes.new()
+    let data = zeros(100_000)
+    assert f.send(data, 0, mut out) == 65536
+    assert out.len() == 65536 + 2 * surang.wire.HEAD
+    assert f.room(0) == 0
+    assert f.send(data, 0, mut out) == 0
+    f.credited(10)?
+    assert f.room(0) == 10
+    assert f.send(data, 0, mut out) == 10
+}
+
+test "a sender stops while the link is full" {
+    let f = Flow.new(2)
+    let out = std.bytes.Bytes.new()
+    assert f.room(LINK_LIMIT) == 0
+    assert f.room(std.u64.MAX) == 0
+    assert f.send(zeros(10), LINK_LIMIT, mut out) == 0
+    assert out.is_empty()
+    assert f.send(zeros(65536), LINK_LIMIT - 1, mut out) == surang.wire.MAX_DATA
+    assert f.room(0) == surang.wire.MAX_DATA
+}
+
+test "credit of zero or beyond the largest window is a bad frame" {
+    let f = Flow.new(2)
+    assert (try f.credited(0)).is_err()
+    assert (try f.credited(std.u32.MAX)).is_err()
+    assert (try f.credited((MAX_WINDOW - WINDOW + 1).to_u32())).is_err()
+    assert (try f.credited((MAX_WINDOW - WINDOW).to_u32())).is_ok()
+    assert (try f.credited(1)).is_err()
+}
+
+test "bytes over the credit are a bad frame" {
+    let f = Flow.new(2)
+    f.received(65536)?
+    assert (try f.received(1)).is_err()
+    assert f.held() == 65536
+    let g = Flow.new(2)
+    assert (try g.received(65537)).is_err()
+    assert (try g.received(std.u64.MAX)).is_err()
+}
+
+test "credit returns only after bytes leave, half a window at a time" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    let out = std.bytes.Bytes.new()
+    f.received(65536)?
+    assert out.is_empty()
+    f.drained(32767, 0, mut pool, mut out)
+    assert out.is_empty()
+    f.drained(1, 0, mut pool, mut out)
+    assert credit_in(out)? == 32768
+    assert f.held() == 32768
+    f.received(32768)?
+    assert (try f.received(1)).is_err()
+}
+
+test "draining more than was received earns nothing extra" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    let out = std.bytes.Bytes.new()
+    f.drained(std.u64.MAX, 0, mut pool, mut out)
+    assert out.is_empty()
+    f.received(40000)?
+    f.drained(std.u64.MAX, 0, mut pool, mut out)
+    assert credit_in(out)? == 40000
+    assert (try f.received(65537)).is_err()
+}
+
+priv fn stream(mut f: Flow, mut pool: Pool, rounds: u64, gap: u64) fails { surang.wire.BadFrame } {
+    let out = std.bytes.Bytes.new()
+    let now: u64 = 1
+    for _ in 0..rounds {
+        let size = f.window / 2
+        f.received(size)?
+        now += gap
+        f.drained(size, now, mut pool, mut out)
+    }
+}
+
+test "a reader that keeps up grows to 4 MiB and no further, and gives it back once" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    stream(mut f, mut pool, 20, FAST)?
+    assert f.window == MAX_WINDOW
+    assert pool.free_bytes() == POOL - (MAX_WINDOW - WINDOW)
+    f.release(mut pool)
+    f.release(mut pool)
+    assert pool.free_bytes() == POOL
+}
+
+test "a slow stream does not grow" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    stream(mut f, mut pool, 20, KEEPS_UP + 1)?
+    assert f.window == WINDOW
+    assert pool.free_bytes() == POOL
+}
+
+test "a reader that leaves bytes behind does not grow" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    let out = std.bytes.Bytes.new()
+    f.received(WINDOW)?
+    for i in 1..20u64 {
+        f.drained(WINDOW / 2, i * FAST, mut pool, mut out)
+        f.received(WINDOW / 2)?
+    }
+    assert f.window == WINDOW
+}
+
+test "growth stops when the shared pool is empty" {
+    let pool = Pool.new(WINDOW * 2)
+    let a = Flow.new(2)
+    let b = Flow.new(4)
+    stream(mut a, mut pool, 20, FAST)?
+    assert a.window == WINDOW * 2
+    stream(mut b, mut pool, 20, FAST)?
+    assert b.window == WINDOW * 2
+    assert pool.free_bytes() == 0
+    a.release(mut pool)
+    stream(mut b, mut pool, 20, FAST)?
+    assert b.window == WINDOW * 2
+    b.release(mut pool)
+    assert pool.free_bytes() == WINDOW * 2
+}
+
+test "after the peer's End no credit goes back and more data is a bad frame" {
+    let f = Flow.new(2)
+    let pool = Pool.new(POOL)
+    let out = std.bytes.Bytes.new()
+    f.received(65536)?
+    f.peer_ended()
+    f.drained(65536, 0, mut pool, mut out)
+    assert out.is_empty()
+    assert f.held() == 0
+    assert (try f.received(1)).is_err()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn relay_frames(mut a: Flow, mut b: Flow, mut pool: Pool, data: std.bytes.Bytes, mut out: std.bytes.Bytes, mut back: std.bytes.Bytes) fails { surang.wire.BadFrame } {
+    for i in 1..200u64 {
+        out.clear()
+        back.clear()
+        let sent = a.send(data, 0, mut out)
+        let at: u64 = 0
+        while surang.wire.next(out.view_of()[at..])? is .Some(h) {
+            b.received(h.len)?
+            at += h.size()
+        }
+        b.drained(sent, i * FAST, mut pool, mut back)
+        if surang.wire.next(back)? is .Some(h) {
+            a.credited(back.view_of()[surang.wire.HEAD..h.size()].load_u32_be(0))?
+        }
+    }
+}
+
+test "moving data and credit allocates nothing" {
+    let a = Flow.new(2)
+    let b = Flow.new(2)
+    let pool = Pool.new(POOL)
+    let data = zeros(32768)
+    let out = std.bytes.Bytes.with_capacity(65536)
+    let back = std.bytes.Bytes.with_capacity(64)
+    relay_frames(mut a, mut b, mut pool, data, mut out, mut back)?
+    assert b.window > WINDOW
+}
+
+test "two honest sides never overrun, never stall and conserve credit" {
+    verify.property(seed: 41, trials: 120) { mut t =>
+        let a = Flow.new(2)
+        let b = Flow.new(2)
+        let pool = Pool.new(t.pick(1_000_000))
+        let start = pool.free_bytes()
+        let data = zeros(70000)
+        let now: u64 = 1
+        let link: u64 = 0
+        let moved: u64 = 0
+        for _ in 0..60u64 {
+            let out = std.bytes.Bytes.new()
+            let back = std.bytes.Bytes.new()
+            link += a.send(data.view_range(0, t.pick(70000)), t.pick(300_000), mut out)
+            let arrives = t.uint_span(0, link)
+            if (try b.received(arrives)).is_err() { return false }
+            link -= arrives
+            now += t.pick(400_000_000)
+            let leaves = t.uint_span(0, b.held())
+            moved += leaves
+            b.drained(leaves, now, mut pool, mut back)
+            let more = credit_in(back) catch { surang.wire.BadFrame {} => return false }
+            if more > 0 && (try a.credited(more.to_u32())).is_err() { return false }
+            if a.credit + link != b.budget { return false }
+            if b.window > MAX_WINDOW || pool.free_bytes() + b.window - WINDOW != start { return false }
+        }
+        let back = std.bytes.Bytes.new()
+        if (try b.received(link)).is_err() { return false }
+        b.drained(b.held(), now, mut pool, mut back)
+        let last = credit_in(back) catch { surang.wire.BadFrame {} => return false }
+        b.release(mut pool)
+        a.credit + last > 0 && pool.free_bytes() == start
+    }
+}

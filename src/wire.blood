@@ -1,0 +1,460 @@
+namespace surang.wire
+
+pub const VERSION: u32 = 1
+pub const HEAD: u64 = 8
+pub const MAX_DATA: u64 = 32768
+pub const MAX_PACKET: u64 = 65507
+pub const MAX_CONTROL: u64 = 16384
+pub const MAX_ALLOW: u64 = 64
+
+priv const MAX_REASON: u64 = 64
+priv const MAX_MESSAGE: u64 = 1024
+priv const MAX_HOST: u64 = 255
+priv const MAX_PEER: u64 = 64
+
+@derive(Copy, Eq, Show)
+pub struct BadFrame {}
+
+@derive(Copy, Eq, Show)
+pub enum Tag {
+    Challenge
+    Login
+    Welcome
+    Refuse
+    Claim
+    Granted
+    Denied
+    Release
+    Open
+    Reach
+    Data
+    Packet
+    End
+    Reset
+    Credit
+    Ping
+    Pong
+}
+
+/// A checked frame header. The body is `input[HEAD..head.size()]`.
+@derive(Copy, Eq, Show)
+pub struct Head {
+    pub tag: Tag
+    pub id: u32
+    pub len: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum Cause {
+    Cancelled
+    Refused
+    Unreachable
+    Bad
+    Denied
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Login {
+    pub version: u32
+    pub session: str
+    pub proof: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Welcome {
+    pub version: u32
+    pub domain: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Refusal {
+    pub reason: str
+    pub message: str
+}
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Kind {
+    Http
+    Tcp
+    Udp
+    Private
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Spec {
+    pub kind: Kind
+    pub name: str = ""
+    pub port: u16 = 0
+    pub login: str = ""
+    pub host: str = ""
+    pub allow: Vec<str> = []
+    pub limit: u64 = 0
+    pub shared: bool = false
+    pub key: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Grant {
+    pub address: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Opening {
+    pub tunnel: u32
+    pub peer: str
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Reaching {
+    pub name: str
+    pub proof: str
+}
+
+/// Every frame but `Data` and `Packet`, decoded.
+@derive(Eq, Show)
+pub enum Control {
+    Challenge([u8; 32])
+    Login(Login)
+    Welcome(Welcome)
+    Refuse(Refusal)
+    Claim(Spec)
+    Granted(Grant)
+    Denied(Refusal)
+    Release
+    Open(Opening)
+    Reach(Reaching)
+    End
+    Reset(Cause)
+    Credit(u32)
+    Ping(u64)
+    Pong(u64)
+}
+
+priv fn tag_byte(tag: Tag) -> u8 {
+    match tag {
+        .Challenge => 1,
+        .Login => 2,
+        .Welcome => 3,
+        .Refuse => 4,
+        .Claim => 5,
+        .Granted => 6,
+        .Denied => 7,
+        .Release => 8,
+        .Open => 9,
+        .Reach => 10,
+        .Data => 11,
+        .Packet => 12,
+        .End => 13,
+        .Reset => 14,
+        .Credit => 15,
+        .Ping => 16,
+        .Pong => 17,
+    }
+}
+
+priv fn tag_of(byte: u8) -> Tag fails { BadFrame } {
+    match byte {
+        1 => .Challenge,
+        2 => .Login,
+        3 => .Welcome,
+        4 => .Refuse,
+        5 => .Claim,
+        6 => .Granted,
+        7 => .Denied,
+        8 => .Release,
+        9 => .Open,
+        10 => .Reach,
+        11 => .Data,
+        12 => .Packet,
+        13 => .End,
+        14 => .Reset,
+        15 => .Credit,
+        16 => .Ping,
+        17 => .Pong,
+        _ => fail BadFrame {},
+    }
+}
+
+priv fn len_fits(tag: Tag, len: u64) -> bool {
+    match tag {
+        .Data => len >= 1 && len <= MAX_DATA,
+        .Packet => len <= MAX_PACKET,
+        .Release | .End => len == 0,
+        .Reset => len == 1,
+        .Credit => len == 4,
+        .Ping | .Pong => len == 8,
+        .Challenge => len == 32,
+        .Login | .Welcome | .Refuse | .Claim | .Granted | .Denied | .Open | .Reach => len >= 2 && len <= MAX_CONTROL,
+    }
+}
+
+priv fn id_fits(tag: Tag, id: u32) -> bool {
+    match tag {
+        .Challenge | .Login | .Welcome | .Refuse | .Ping | .Pong => id == 0,
+        .Open => id != 0 && id % 2 == 0,
+        .Reach => id % 2 == 1,
+        .Claim | .Granted | .Denied | .Release | .Data | .Packet | .End | .Reset | .Credit => id != 0,
+    }
+}
+
+/// Header and body together, in bytes.
+pub fn Head.size(h: Head) -> u64 { HEAD + h.len }
+
+/// The header of the first frame in `input`, `.None` until that frame is whole. A bad header fails at once.
+pub fn next(input: [u8]) -> Option<Head> fails { BadFrame } {
+    if input.len() < HEAD { return .None }
+    let tag = tag_of(input[0])?
+    let len = input.load_u24_be(1).to_u64()
+    let id = input.load_u32_be(4)
+    if !len_fits(tag, len) || !id_fits(tag, id) { fail BadFrame {} }
+    if input.len() - HEAD < len { return .None }
+    .Some(Head { tag, id, len })
+}
+
+priv fn json<T: std.Json>(body: [u8]) -> T fails { BadFrame } {
+    std.json.decode_bytes<T>(body) catch { _ => fail BadFrame {} }
+}
+
+priv fn cause_byte(cause: Cause) -> u8 {
+    match cause {
+        .Cancelled => 0,
+        .Refused => 1,
+        .Unreachable => 2,
+        .Bad => 3,
+        .Denied => 4,
+    }
+}
+
+priv fn cause_of(byte: u8) -> Cause fails { BadFrame } {
+    match byte {
+        0 => .Cancelled,
+        1 => .Refused,
+        2 => .Unreachable,
+        3 => .Bad,
+        4 => .Denied,
+        _ => fail BadFrame {},
+    }
+}
+
+priv fn hex_of(text: str, bytes: u64) -> bool {
+    text.len() == bytes * 2 && std.enc.is_lower_hex(text)
+}
+
+priv fn visible(text: str, most: u64) -> bool {
+    let raw: [u8] = text
+    if raw.len() == 0 || raw.len() > most { return false }
+    for c in raw {
+        if c < '!' || c > '~' { return false }
+    }
+    true
+}
+
+/// 1 to 63 lowercase letters, digits and hyphens, with no hyphen at either end.
+pub fn name_ok(name: str) -> bool {
+    let raw: [u8] = name
+    let len = raw.len()
+    if len == 0 || len > 63 || raw[0] == '-' || raw[len - 1] == '-' { return false }
+    for c in raw {
+        let fine = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'
+        if !fine { return false }
+    }
+    true
+}
+
+/// What is wrong with a tunnel's settings, if anything, in words for its owner.
+pub fn Spec.flaw(s: Spec) -> Option<str> {
+    if s.name.is_empty() {
+        if s.kind is .Private { return .Some("a private tunnel needs a name") }
+    } else if !name_ok(s.name) {
+        return .Some("name must be 1 to 63 lowercase letters, digits or hyphens, with no hyphen at the ends")
+    }
+    if !s.login.is_empty() {
+        if !(s.kind is .Http) { return .Some("login works only on http tunnels") }
+        if surang.auth.login_flaw(s.login) is .Some(why) { return .Some("login $why") }
+    }
+    if !s.host.is_empty() && !visible(s.host, MAX_HOST) { return .Some("host is not a host name") }
+    if s.allow.len() > MAX_ALLOW { return .Some("allow has more than 64 entries") }
+    for entry in s.allow {
+        let bad = try surang.cidr.parse(entry)
+        if bad.is_err() { return .Some("allow holds something that is not an address or CIDR block") }
+    }
+    if s.kind is .Private {
+        if surang.auth.token_flaw(s.key) is .Some(why) { return .Some("key $why") }
+    } else if !s.key.is_empty() {
+        return .Some("key works only on private tunnels")
+    }
+    .None
+}
+
+priv fn refusal(body: [u8]) -> Refusal fails { BadFrame } {
+    let r = json<Refusal>(body)?
+    if r.reason.len() > MAX_REASON || r.message.len() > MAX_MESSAGE { fail BadFrame {} }
+    r
+}
+
+/// Decodes the body of any frame but `Data` and `Packet`, which fail here.
+pub fn decode(head: Head, body: [u8]) -> Control fails { BadFrame } {
+    if body.len() != head.len || !len_fits(head.tag, head.len) { fail BadFrame {} }
+    match head.tag {
+        .Challenge => {
+            let bytes: [u8; 32] = [0; 32]
+            for i in 0..32u64 {
+                bytes[i] = body[i]
+            }
+            .Challenge(bytes)
+        }
+        .Login => {
+            let login = json<Login>(body)?
+            if !hex_of(login.session, 16) || !hex_of(login.proof, 32) { fail BadFrame {} }
+            .Login(login)
+        }
+        .Welcome => {
+            let welcome = json<Welcome>(body)?
+            if !visible(welcome.domain, MAX_HOST) { fail BadFrame {} }
+            .Welcome(welcome)
+        }
+        .Refuse => .Refuse(refusal(body)?),
+        .Claim => {
+            let spec = json<Spec>(body)?
+            if spec.flaw().is_some() { fail BadFrame {} }
+            .Claim(spec)
+        }
+        .Granted => {
+            let grant = json<Grant>(body)?
+            if !visible(grant.address, MAX_MESSAGE) { fail BadFrame {} }
+            .Granted(grant)
+        }
+        .Denied => .Denied(refusal(body)?),
+        .Release => .Release,
+        .Open => {
+            let opening = json<Opening>(body)?
+            if opening.tunnel == 0 || !visible(opening.peer, MAX_PEER) { fail BadFrame {} }
+            .Open(opening)
+        }
+        .Reach => {
+            let reaching = json<Reaching>(body)?
+            if !name_ok(reaching.name) || !hex_of(reaching.proof, 32) { fail BadFrame {} }
+            .Reach(reaching)
+        }
+        .End => .End,
+        .Reset => .Reset(cause_of(body[0])?),
+        .Credit => {
+            let bytes = body.load_u32_be(0)
+            if bytes == 0 { fail BadFrame {} }
+            .Credit(bytes)
+        }
+        .Ping => .Ping(body.load_u64_be(0)),
+        .Pong => .Pong(body.load_u64_be(0)),
+        .Data | .Packet => fail BadFrame {},
+    }
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, tag: Tag, id: u32, len: u64) {
+    out.reserve(HEAD + len)
+    out.push_byte(tag_byte(tag))
+    out.push_u24_be(len.to_u32())
+    out.push_u32_be(id)
+}
+
+priv fn push_json<T: std.Json>(mut out: std.bytes.Bytes, tag: Tag, id: u32, x: T) {
+    let text = std.json.encode(x)
+    push_head(mut out, tag, id, text.len())
+    out.push_str(text)
+}
+
+/// Appends `body` as `Data`, in as many frames as it needs.
+pub fn push_data(mut out: std.bytes.Bytes, id: u32, body: [u8]) {
+    let at: u64 = 0
+    while at < body.len() {
+        let end = std.num.min(at + MAX_DATA, body.len())
+        push_head(mut out, .Data, id, end - at)
+        out.push_bytes(body[at..end])
+        at = end
+    }
+}
+
+/// Appends one datagram, or answers false when it is larger than `MAX_PACKET`.
+pub fn push_packet(mut out: std.bytes.Bytes, id: u32, body: [u8]) -> bool {
+    if body.len() > MAX_PACKET { return false }
+    push_head(mut out, .Packet, id, body.len())
+    out.push_bytes(body)
+    true
+}
+
+pub fn push_challenge(mut out: std.bytes.Bytes, bytes: [u8; 32]) {
+    push_head(mut out, .Challenge, 0, 32)
+    out.push_bytes(bytes)
+}
+
+pub fn push_login(mut out: std.bytes.Bytes, login: Login) {
+    push_json(mut out, .Login, 0, login)
+}
+
+pub fn push_welcome(mut out: std.bytes.Bytes, welcome: Welcome) {
+    push_json(mut out, .Welcome, 0, welcome)
+}
+
+priv fn clip(text: str, most: u64) -> str {
+    let kept: view str = text[0..text.floor_char_boundary(std.num.min(most, text.len()))]
+    kept.to_owned()
+}
+
+priv fn clipped(r: Refusal) -> Refusal {
+    Refusal { reason: clip(r.reason, MAX_REASON), message: clip(r.message, MAX_MESSAGE) }
+}
+
+/// A long message is cut to 1024 bytes.
+pub fn push_refuse(mut out: std.bytes.Bytes, refusal: Refusal) {
+    push_json(mut out, .Refuse, 0, clipped(refusal))
+}
+
+/// The spec must have no `flaw`, or the relay closes the link.
+pub fn push_claim(mut out: std.bytes.Bytes, tunnel: u32, spec: Spec) {
+    push_json(mut out, .Claim, tunnel, spec)
+}
+
+pub fn push_granted(mut out: std.bytes.Bytes, tunnel: u32, grant: Grant) {
+    push_json(mut out, .Granted, tunnel, grant)
+}
+
+/// A long message is cut to 1024 bytes.
+pub fn push_denied(mut out: std.bytes.Bytes, tunnel: u32, refusal: Refusal) {
+    push_json(mut out, .Denied, tunnel, clipped(refusal))
+}
+
+pub fn push_release(mut out: std.bytes.Bytes, tunnel: u32) {
+    push_head(mut out, .Release, tunnel, 0)
+}
+
+pub fn push_open(mut out: std.bytes.Bytes, id: u32, opening: Opening) {
+    push_json(mut out, .Open, id, opening)
+}
+
+pub fn push_reach(mut out: std.bytes.Bytes, id: u32, reaching: Reaching) {
+    push_json(mut out, .Reach, id, reaching)
+}
+
+pub fn push_end(mut out: std.bytes.Bytes, id: u32) {
+    push_head(mut out, .End, id, 0)
+}
+
+pub fn push_reset(mut out: std.bytes.Bytes, id: u32, cause: Cause) {
+    push_head(mut out, .Reset, id, 1)
+    out.push_byte(cause_byte(cause))
+}
+
+pub fn push_credit(mut out: std.bytes.Bytes, id: u32, bytes: u32) {
+    push_head(mut out, .Credit, id, 4)
+    out.push_u32_be(bytes)
+}
+
+pub fn push_ping(mut out: std.bytes.Bytes, stamp: u64) {
+    push_head(mut out, .Ping, 0, 8)
+    out.push_u64_be(stamp)
+}
+
+pub fn push_pong(mut out: std.bytes.Bytes, stamp: u64) {
+    push_head(mut out, .Pong, 0, 8)
+    out.push_u64_be(stamp)
+}

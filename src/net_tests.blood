@@ -1,0 +1,405 @@
+namespace surang.net
+
+const TEST_ROOT: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBejCCASCgAwIBAgIUUqHj1w2Uo3S7Z1kNklx4NoNiJsEwCgYIKoZIzj0EAwIw
+    GjEYMBYGA1UEAwwPc3VyYW5nIHRlc3Qgb25lMCAXDTI2MTIzMDE4MjEwOVoYDzIx
+    MjYxMjA2MTgyMTA5WjAaMRgwFgYDVQQDDA9zdXJhbmcgdGVzdCBvbmUwWTATBgcq
+    hkjOPQIBBggqhkjOPQMBBwNCAAR80kvg8uL7ePwrQUu3/GEHJCV9oCz+SKnXC8gK
+    oSt7tetvmdu1NOrCQyy9+sVSLgtb5Lu/Gs0oXK3de/EXPpelo0IwQDAdBgNVHQ4E
+    FgQU6LquGDLvION3wyUls7jJYGQLdoUwDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB
+    /wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIhANCwx8PtHIRyU1cN4ik93SnR2dCT
+    KyBrvgFkJKEflrxRAiBawVijGbQTY7PriN4sK3NkVFa/5W6mbLPDLIEK0ChKtg==
+    -----END CERTIFICATE-----
+    """
+
+const OTHER_ROOT: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBeTCCASCgAwIBAgIUVEO1opMFVlHLE6vsJZj2nZ9ozNQwCgYIKoZIzj0EAwIw
+    GjEYMBYGA1UEAwwPc3VyYW5nIHRlc3QgdHdvMCAXDTI2MTIzMDE4MjEwOVoYDzIx
+    MjYxMjA2MTgyMTA5WjAaMRgwFgYDVQQDDA9zdXJhbmcgdGVzdCB0d28wWTATBgcq
+    hkjOPQIBBggqhkjOPQMBBwNCAATqzfJ1/EbSU+YZ97EGkz8Dqm7ZACUL6vfUY/wc
+    aUdePjTJRwxTBRwW8R9+HVhJs+KVnvSx8UPDUCXo/CSQAvGko0IwQDAdBgNVHQ4E
+    FgQUc7uzIAIFqcJXFR5ydL0aZTodaT8wDgYDVR0PAQH/BAQDAgIEMA8GA1UdEwEB
+    /wQFMAMBAf8wCgYIKoZIzj0EAwIDRwAwRAIgG4EkorUC5GRoBuhbl+oJOOzGInAd
+    MARkaRo91INbTogCIACx+xEEboJkf9G5TjxK5pW5d5hxoMR/pzGGBBPk8cGC
+    -----END CERTIFICATE-----
+    """
+
+const TEST_CHAIN: str = """
+    -----BEGIN CERTIFICATE-----
+    MIIBoDCCAUagAwIBAgIUZ0n8Q1JM8clFJnE8YKRuEv0/vQ0wCgYIKoZIzj0EAwIw
+    GjEYMBYGA1UEAwwPc3VyYW5nIHRlc3Qgb25lMCAXDTI2MTIzMDE4MjExMFoYDzIx
+    MjUwNzI0MTgyMTEwWjAVMRMwEQYDVQQDDApyZWxheS50ZXN0MFkwEwYHKoZIzj0C
+    AQYIKoZIzj0DAQcDQgAEERMoOEqajW3q46yxPzHH6aF1+k+dxUND/jXOFYVx2g8H
+    9WofDjzFKuXFwVgp+V+DjHU3wHAhEcrHl7SG4UJJJKNtMGswFQYDVR0RBA4wDIIK
+    cmVsYXkudGVzdDAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDATBgNVHSUE
+    DDAKBggrBgEFBQcDATAfBgNVHSMEGDAWgBTouq4YMu8g43fDJSWzuMlgZAt2hTAK
+    BggqhkjOPQQDAgNIADBFAiAZUD7GwWzEqO1y78/HO1+fRHs/TWr7+9HipfqDDu04
+    GQIhAK37wKsIihdLrF8H7EUT0joHp3UL0hLrf2rpbdL7bvwY
+    -----END CERTIFICATE-----
+    """
+
+const TEST_KEY: str = """
+    -----BEGIN PRIVATE KEY-----
+    MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQghaTuUhIDk0e4ZOs/
+    GhcVww/nLTn9A6pZ04U38vmecHOhRANCAAQREyg4SpqNberjrLE/McfpoXX6T53F
+    Q0P+Nc4VhXHaDwf1ah8OPMUq5cXBWCn5X4OMdTfAcCERyseXtIbhQkkk
+    -----END PRIVATE KEY-----
+    """
+
+const MIB: u64 = 1048576
+const TICK: u64 = 5000000
+
+
+fn pattern(n: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..n { b.push_byte(((i * 7 + i / 251) & 0xff).to_u8()) }
+    b
+}
+
+fn trust(mut l: Loop, name: str, root: str) fails { std.sys.IoError } {
+    let store = tls.TrustStore.from_pem(std.bytes.of_str(root).view_of()) ?? fail std.sys.io(.Invalid, "root")
+    let who = tls.ServerName.parse(name) ?? fail std.sys.io(.Invalid, "name")
+    l.trust(move who, move store)
+}
+
+@derive(Copy)
+struct Pair {
+    client: u64
+    server: u64
+}
+
+fn join(mut l: Loop, secure: bool) -> Pair needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { std.sys.IoError } {
+    let door = l.listen(std.sys.SocketAddr.localhost(0))?
+    let client = l.dial(std.sys.SocketAddr.localhost(l.port(door)), secure, std.sys.Clock.wall())?
+    let server: Option<u64> = .None
+    for _ in 0..400 {
+        l.wait(TICK)?
+        while l.next() is .Some(_) {}
+        if server is .None { server = l.accept(door, secure) }
+        if server is .Some(s) && !l.slots[client].opening && !l.slots[s].opening { break }
+    }
+    l.close(door)
+    Pair { client, server: server ?? fail std.sys.io(.TimedOut, "accept") }
+}
+
+/// Echoes `n` bytes through the pair, then closes both directions.
+fn echo(mut l: Loop, p: Pair, n: u64) -> bool needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let want = pattern(n)
+    l.slots[p.client].tx.push_bytes(want.view_of())
+    let got = std.bytes.Bytes.new()
+    let _ = l.flush(p.client)
+    for _ in 0..20000 {
+        l.wait(TICK)?
+        while l.next() is .Some(_) {}
+        l.fill(p.server, 131072)
+        if l.backlog(p.server) < MIB {
+            l.slots[p.server].tx.push_bytes(l.slots[p.server].rx.view_of())
+            l.slots[p.server].rx.clear()
+        }
+        let _ = l.flush(p.server)
+        l.fill(p.client, 131072)
+        got.push_bytes(l.slots[p.client].rx.view_of())
+        l.slots[p.client].rx.clear()
+        let _ = l.flush(p.client)
+        if l.slots[p.client].broken || l.slots[p.server].broken { return false }
+        if got.len() >= n { break }
+        if l.has_more(p.server) { l.touch(p.server) }
+        if l.has_more(p.client) { l.touch(p.client) }
+    }
+    got.view_of() == want.view_of()
+}
+
+/// Gives `body` a loop, with the test certificate when `identified`, and always takes it apart.
+fn with_loop(identified: bool, body: (mut Loop) -> ()) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    let l = Loop.open()?
+    let ready = if identified { try identify(mut l) } else { Result<(), std.sys.IoError>.Ok(()) }
+    if ready.is_ok() { body(mut l) }
+    l.shutdown()
+    ready?
+}
+
+fn identify(mut l: Loop) needs { tls.Tls } fails { std.sys.IoError } {
+    try { l.identify(std.bytes.of_str(TEST_CHAIN).view_of(), std.bytes.of_str(TEST_KEY).view_of(), "relay.test")? } catch {
+        BadIdentity { why } => fail std.sys.io(.Invalid, why)
+    }
+    trust(mut l, "relay.test", TEST_ROOT)?
+}
+
+/// Runs both ends until `done` or two seconds passed.
+fn settle(mut l: Loop, i: u64, server: Option<u64>) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { std.sys.IoError } {
+    for _ in 0..40 {
+        l.wait(TICK)?
+        while l.next() is .Some(_) {}
+        if server is .Some(s) { l.fill(s, 1024) }
+        l.fill(i, 1024)
+        if l.slots[i].ended || l.slots[i].broken { return }
+    }
+}
+
+test "plain bytes cross in both directions" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let p = join(mut l, false)?
+                assert echo(mut l, p, 6 * MIB)?
+                assert l.peer(p.server) == .Some(std.sys.IpAddr.V4(std.sys.Ipv4Addr.LOCALHOST))
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "secure bytes cross in both directions" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(true) { mut l =>
+            try {
+                let p = join(mut l, true)?
+                assert echo(mut l, p, 6 * MIB)?
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a finished sender is seen as ended while the other direction still works" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let p = join(mut l, false)?
+                l.slots[p.client].tx.push_str("last words")
+                l.slots[p.client].finishing = true
+                let _ = l.flush(p.client)
+                settle(mut l, p.server, .None)?
+                assert l.slots[p.server].ended && !l.slots[p.server].broken
+                assert l.slots[p.server].rx.view_of() == std.bytes.of_str("last words").view_of()
+                l.slots[p.server].tx.push_str("answer")
+                l.slots[p.server].finishing = true
+                let _ = l.flush(p.server)
+                settle(mut l, p.client, .None)?
+                assert l.slots[p.client].rx.view_of() == std.bytes.of_str("answer").view_of()
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a secure peer that finishes delivers everything it sent first" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(true) { mut l =>
+            try {
+                let p = join(mut l, true)?
+                l.slots[p.server].tx.push_str("goodbye")
+                l.slots[p.server].finishing = true
+                let _ = l.flush(p.server)
+                settle(mut l, p.client, .None)?
+                assert l.slots[p.client].rx.view_of() == std.bytes.of_str("goodbye").view_of()
+                assert l.slots[p.client].ended && !l.slots[p.client].broken
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a relay that cannot prove its name is refused" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        for (name, root) in [("other.test", TEST_ROOT), ("relay.test", OTHER_ROOT)] {
+            with_loop(true) { mut l =>
+                try {
+                    trust(mut l, name, root)?
+                    let p = join(mut l, true)?
+                    assert l.slots[p.client].broken && l.slots[p.client].untrusted
+                    assert l.slots[p.client].rx.is_empty()
+                } catch { e => std.test.fail_msg(std.text.show(e)) }
+            }?
+        }
+    }
+}
+
+test "garbage on a secure door breaks only that connection" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(true) { mut l =>
+            try {
+                let door = l.listen(std.sys.SocketAddr.localhost(0))?
+                let there = std.sys.SocketAddr.localhost(l.port(door))
+                let rude = l.dial(there, false, std.sys.Clock.wall())?
+                let silent = l.dial(there, false, std.sys.Clock.wall())?
+                let guests: Vec<u64> = []
+                for _ in 0..40 {
+                    l.wait(TICK)?
+                    while l.next() is .Some(_) {}
+                    if l.slots[rude].tx.is_empty() { l.slots[rude].tx.push_str("GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n") }
+                    let _ = l.flush(rude)
+                    while l.accept(door, true) is .Some(i) { guests.push(i) }
+                }
+                assert guests.len() == 2
+                let broken: u64 = 0
+                for g in guests { if l.slots[g].broken { broken += 1 } else { assert l.slots[g].opening } }
+                assert broken == 1 && !l.slots[silent].broken
+                let p = join(mut l, true)?
+                assert echo(mut l, p, 1000)?
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a secure door without a certificate turns everyone away" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let door = l.listen(std.sys.SocketAddr.localhost(0))?
+                let i = l.dial(std.sys.SocketAddr.localhost(l.port(door)), false, std.sys.Clock.wall())?
+                for _ in 0..40 {
+                    l.wait(TICK)?
+                    while l.next() is .Some(_) {}
+                    assert l.accept(door, true) is .None
+                    l.fill(i, 1024)
+                    if l.slots[i].ended || l.slots[i].broken { break }
+                }
+                assert l.slots[i].ended || l.slots[i].broken
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a new certificate serves new connections and leaves old ones alone" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(true) { mut l =>
+            try {
+                let old = join(mut l, true)?
+                assert (try l.identify(std.bytes.of_str("nonsense").view_of(), std.bytes.of_str(TEST_KEY).view_of(), "relay.test")).is_err()
+                assert (try l.identify(std.bytes.of_str(OTHER_ROOT).view_of(), std.bytes.of_str(TEST_KEY).view_of(), "relay.test")).is_err()
+                identify(mut l)?
+                assert echo(mut l, old, 100000)?
+                let new = join(mut l, true)?
+                assert echo(mut l, new, 100000)?
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "nobody listening is a broken connection" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let door = l.listen(std.sys.SocketAddr.localhost(0))?
+                let port = l.port(door)
+                l.close(door)
+                try {
+                    let i = l.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall())?
+                    settle(mut l, i, .None)?
+                    assert l.slots[i].broken && !l.slots[i].opening
+                } catch { std.sys.IoError { .. } => {} }
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "writing to a peer that left breaks the connection and nothing else" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let p = join(mut l, false)?
+                l.close(p.server)
+                for _ in 0..20 {
+                    l.slots[p.client].tx.push_bytes(pattern(100000).view_of())
+                    let _ = l.flush(p.client)
+                    l.wait(TICK)?
+                    while l.next() is .Some(_) {}
+                }
+                assert l.slots[p.client].broken
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a slow reader holds back only what the system could not take" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        for secure in [false, true] {
+            with_loop(true) { mut l =>
+                try {
+                    let p = join(mut l, secure)?
+                    l.slots[p.server].tx.push_bytes(pattern(32 * MIB).view_of())
+                    let _ = l.flush(p.server)
+                    l.wait(0)?
+                    assert l.backlog(p.server) > MIB && !l.slots[p.server].broken
+                } catch { e => std.test.fail_msg(std.text.show(e)) }
+            }?
+        }
+    }
+}
+
+test "a closed slot is used again under a new generation" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let a = l.bind_packets(std.sys.SocketAddr.localhost(0))?
+                let first = l.generation(a)
+                l.touch(a)
+                l.close(a)
+                l.close(a)
+                assert l.next() is .None && !l.is_open(a)
+                let b = l.bind_packets(std.sys.SocketAddr.localhost(0))?
+                assert a == b && l.generation(b) != first
+                assert l.is_open(b) && l.next() is .None
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "packets keep their edges and their sender" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let door = l.bind_packets(std.sys.SocketAddr.localhost(0))?
+                let guest = l.dial_packets(std.sys.SocketAddr.localhost(l.port(door)))?
+                for size in [0u64, 1, 1200, 9000] {
+                    assert l.send(guest, .None, pattern(size).view_of())
+                    let got = std.bytes.Bytes.new()
+                    let from: Option<std.sys.SocketAddr> = .None
+                    for _ in 0..100 {
+                        l.wait(TICK)?
+                        while l.next() is .Some(_) {}
+                        from = l.receive(door, mut got)
+                        if from is .Some(_) { break }
+                    }
+                    assert got.view_of() == pattern(size).view_of()
+                    assert from == .Some(std.sys.SocketAddr.localhost(l.port(guest)))
+                    assert l.receive(door, mut got) is .None
+                    assert l.send(door, from, std.bytes.of_str("back").view_of())
+                    let back = std.bytes.Bytes.new()
+                    for _ in 0..100 {
+                        l.wait(TICK)?
+                        while l.next() is .Some(_) {}
+                        if l.receive(guest, mut back) is .Some(_) { break }
+                    }
+                    assert back.view_of() == std.bytes.of_str("back").view_of()
+                }
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
+
+test "a packet to nobody does not stop the socket" {
+    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+        with_loop(false) { mut l =>
+            try {
+                let gone = l.bind_packets(std.sys.SocketAddr.localhost(0))?
+                let port = l.port(gone)
+                let guest = l.dial_packets(std.sys.SocketAddr.localhost(port))?
+                l.close(gone)
+                let into = std.bytes.Bytes.new()
+                for _ in 0..5 {
+                    let _ = l.send(guest, .None, std.bytes.of_str("anyone").view_of())
+                    l.wait(TICK)?
+                    assert l.receive(guest, mut into) is .None
+                }
+                let back = l.bind_packets(std.sys.SocketAddr.localhost(port))?
+                let _ = l.send(guest, .None, std.bytes.of_str("clear").view_of())
+                assert l.send(guest, .None, std.bytes.of_str("again").view_of())
+                for _ in 0..20 {
+                    l.wait(TICK)?
+                    if l.receive(back, mut into) is .Some(_) { break }
+                }
+                assert into.len() > 0
+            } catch { e => std.test.fail_msg(std.text.show(e)) }
+        }?
+    }
+}
