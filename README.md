@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/surang-dark.svg">
-    <img src="assets/surang-light.svg" alt="surang" width="300">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/surang-dark.svg">
+    <img src="docs/assets/surang-light.svg" alt="surang" width="300">
   </picture>
 </p>
 
@@ -38,15 +38,40 @@ there is no switch to turn that off.
 
 ## Install
 
-Take the program for your system from the [releases](https://github.com/disolaterX/surang/releases), or build it with
-[Blood](https://github.com/anomalyco/blood) 0.0.28:
+On your machine, macOS 15 or Linux with glibc 2.34 and newer. Run it again to update:
 
 ```
-git clone https://github.com/disolaterX/surang && cd surang
-blood build --release -o surang
+curl -fsSL https://surang.disolaterx.com/install.sh | sh
 ```
 
-It runs on macOS and on Linux with glibc.
+On a server that already runs nginx, once [the domain and certificate](https://surang.disolaterx.com/docs.html#server)
+are there. This prints every change; leave out `--dry-run` to make them:
+
+```
+curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- --domain tunnel.example.com --dry-run
+```
+
+The scripts check each download against its checksum. The programs are also in the
+[releases](https://github.com/disolaterX/surang/releases). To build it yourself, get
+[Blood](https://github.com/anomalyco/blood) 0.0.28 and run `blood build --release -o surang`.
+
+## Remove
+
+From your machine. Your settings stay, unless you end the line with `| sh -s -- --all`:
+
+```
+curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh
+```
+
+From the server, everything the install added and nothing else. Add `--dry-run` to look first:
+
+```
+curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- uninstall
+```
+
+Remove it from the server before you delete the certificate: nginx does not start with a site whose certificate is gone.
+
+## Set up
 
 ### The server
 
@@ -60,9 +85,7 @@ surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem 
   --http 0.0.0.0:80 --https 0.0.0.0:443
 ```
 
-If nginx already has ports 80 and 443, `deploy/install.sh` puts surang behind it as a systemd service, and
-`deploy/uninstall.sh` removes exactly what it added. Try `deploy/install.sh --dry-run` first. Run the uninstaller
-before you delete the certificate: nginx does not start with a site whose certificate is gone.
+If nginx already has ports 80 and 443, `server.sh` above puts surang behind it as a systemd service instead.
 
 ### Your machine
 
