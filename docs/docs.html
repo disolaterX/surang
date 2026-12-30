@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>surang docs</title>
+<meta name="description" content="How to install, use, update and remove surang on your machine and on your server.">
+<link rel="icon" href="assets/mark.svg" type="image/svg+xml">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="">
+<div class="wrap">
+<header class="top">
+  <a href="./"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/surang-dark.svg"><img src="assets/surang-light.svg" alt="surang" width="127" height="38"></picture></a>
+  <a href="docs.html">Docs</a>
+  <a href="https://github.com/disolaterX/surang">GitHub</a>
+</header>
+<div class="docs">
+<nav aria-label="On this page">
+  <a href="#server">Your server</a>
+  <a href="#machine">Your machine</a>
+  <a href="#web">Web tunnels</a>
+  <a href="#ports">TCP and UDP</a>
+  <a href="#private">Private tunnels</a>
+  <a href="#file">Tunnels in a file</a>
+  <a href="#watch">See what is running</a>
+  <a href="#update">Update</a>
+  <a href="#remove">Remove</a>
+  <a href="#safe">Safety</a>
+  <a href="#problems">Problems</a>
+</nav>
+<article>
+<h1>Docs</h1>
+<p>surang has two ends. The relay runs on a server with a public address. The client runs next to whatever you want to show. Both are the same program.</p>
+
+<h2 id="server">Your server</h2>
+<p>You need a Linux server with systemd and nginx, and a domain. The examples use <code>tunnel.example.com</code>.</p>
+
+<h3>Point the domain at the server</h3>
+<p>Add two DNS records with the server's address: <code>tunnel.example.com</code> and <code>*.tunnel.example.com</code>. If your DNS is at Cloudflare, set both to "DNS only", because its proxy does not pass TCP and UDP tunnels.</p>
+
+<h3>Get a certificate</h3>
+<p>It has to cover both names, which needs a DNS challenge. certbot has an add-on for most DNS providers. With Cloudflare on Debian, first put an API token that may edit this domain's DNS in <code>/root/cloudflare.ini</code>, as <code>dns_cloudflare_api_token = ...</code>, readable only by root. Then:</p>
+<div class="code"><pre>sudo apt install certbot python3-certbot-dns-cloudflare
+sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/cloudflare.ini \
+  --cert-name tunnel.example.com -d tunnel.example.com -d '*.tunnel.example.com'</pre></div>
+
+<h3>Install the relay</h3>
+<p>Look first. This prints every change and makes none:</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- --domain tunnel.example.com --dry-run</pre></div>
+<p>Then install:</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- --domain tunnel.example.com</pre></div>
+<p>It adds a service and one nginx site, and reloads nginx once. Your other sites are not edited. If a step fails, it puts everything back. The relay may use half a processor core and 256 MB of memory.</p>
+<div class="scroll"><table>
+  <thead><tr><th>Option</th><th>Default</th><th>What it is</th></tr></thead>
+  <tbody>
+    <tr><th><code>--cert-dir DIR</code></th><td>certbot's</td><td>Holds <code>fullchain.pem</code> and <code>privkey.pem</code></td></tr>
+    <tr><th><code>--link ADDRESS:PORT</code></th><td>0.0.0.0:7000</td><td>Where clients connect</td></tr>
+    <tr><th><code>--ports FIRST-LAST</code></th><td>20000-20099</td><td>Public ports for TCP and UDP tunnels</td></tr>
+    <tr><th><code>--http-port PORT</code></th><td>8080</td><td>Between nginx and the relay. Change it if 8080 is taken</td></tr>
+    <tr><th><code>--status-port PORT</code></th><td>7001</td><td>The status page, only on the server itself</td></tr>
+  </tbody>
+</table></div>
+
+<h3>Open the firewall</h3>
+<p>Let in TCP 443 and 7000, and TCP and UDP 20000 to 20099. The script does not touch your firewall.</p>
+
+<h3>A server without nginx</h3>
+<p>The relay can answer visitors itself:</p>
+<div class="code"><pre>surang token > token && chmod 600 token
+surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem --token-file token \
+  --http 0.0.0.0:80 --https 0.0.0.0:443</pre></div>
+
+<h2 id="machine">Your machine</h2>
+<p>For macOS 15 or newer, and Linux with glibc 2.34 or newer (Debian 12, Ubuntu 22.04). It goes to <code>~/.local/bin</code> and does not need root.</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/install.sh | sh</pre></div>
+<p>To put it somewhere else, end the line with <code>| sh -s -- --dir /some/folder</code>. The script checks the download against its checksum first.</p>
+
+<h3>Connect it to your server</h3>
+<p>The server made a token when you installed the relay. Copy it over, readable only by you:</p>
+<div class="code"><pre>mkdir -p ~/.config/surang
+(umask 077; ssh root@tunnel.example.com cat /etc/surang/token > ~/.config/surang/token)</pre></div>
+<p>Then put this in <code>~/.config/surang/surang.toml</code>:</p>
+<div class="code"><pre>relay = "tunnel.example.com"
+token_file = "~/.config/surang/token"</pre></div>
+
+<h2 id="web">Web tunnels</h2>
+<div class="code"><pre>surang http 3000 demo</pre></div>
+<p>Whatever runs on port 3000 is now at <code>https://demo.tunnel.example.com</code>. Leave out the name and you get a random one. Stop it with Ctrl-C.</p>
+
+<h3>Ask for a password</h3>
+<p>Write <code>USER:PASSWORD</code> in a file that only you can read. After ten wrong passwords in a minute, an address has to wait for that minute to end.</p>
+<div class="code"><pre>surang http 3000 demo --login-file login</pre></div>
+
+<h3>See and replay requests</h3>
+<div class="code"><pre>surang http 3000 demo --inspect 4040</pre></div>
+<p>Open <code>http://localhost:4040</code> on your machine. Pick a request to see its headers and body, and send it to your service again.</p>
+
+<h3>If your service checks its own name</h3>
+<p>Some development servers refuse a name they do not know. <code>--host rewrite</code> sends them their own address instead.</p>
+
+<h2 id="ports">TCP and UDP</h2>
+<table class="cmds"><tbody>
+<tr><td><code>surang tcp 22</code></td><td>Any free public port</td></tr>
+<tr><td><code>surang tcp 22 20010</code></td><td>Public port 20010</td></tr>
+<tr><td><code>surang udp 9000 20002</code></td><td>UDP, public port 20002</td></tr>
+</tbody></table>
+<p>To let in only some addresses, add <code>--allow 203.0.113.0/24</code>. You can repeat it. <code>--limit 5MB</code> caps the tunnel at 5 MB a second. Both work for web tunnels too.</p>
+
+<h2 id="private">Private tunnels</h2>
+<p>A private tunnel has no public port. Both ends need the same key file.</p>
+<div class="code"><pre>(umask 077; surang token > db.key)</pre></div>
+<table class="cmds"><tbody>
+<tr><td><code>surang private 5432 db --key-file db.key</code></td><td>Where the database is</td></tr>
+<tr><td><code>surang reach db 5432 --key-file db.key</code></td><td>Where you need it, on local port 5432</td></tr>
+</tbody></table>
+
+<h2 id="file">Tunnels in a file</h2>
+<p>Add tunnels to <code>surang.toml</code> and start them all with <code>surang up</code>. <code>surang check</code> shows what that would start.</p>
+<div class="code"><pre>[tunnel.demo]
+http = 3000
+
+[tunnel.game]
+udp = 9000
+port = 20002
+allow = ["203.0.113.0/24"]
+limit = "5MB"</pre></div>
+
+<h2 id="watch">See what is running</h2>
+<p>The relay has a status page that only the server itself can open. To see it from your machine:</p>
+<div class="code"><pre>ssh -L 7001:127.0.0.1:7001 root@tunnel.example.com</pre></div>
+<p>Then open <code>http://localhost:7001</code>. The same port has <code>/status.json</code> and <code>/metrics</code> for Prometheus. The log is in <code>journalctl -u surang</code>.</p>
+
+<h2 id="update">Update</h2>
+<p>Run the same install command again, on your machine or on the server. On the server, use the same options as the first time. If the new version does not start, the script goes back to the old one. Clients reconnect by themselves.</p>
+
+<h2 id="remove">Remove</h2>
+<h3>From your machine</h3>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh</pre></div>
+<p>This removes the program and keeps your settings. To remove <code>surang.toml</code> and the token as well:</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/uninstall.sh | sh -s -- --all</pre></div>
+
+<h3>From your server</h3>
+<p>See what would go, then remove it:</p>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- uninstall --dry-run
+curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- uninstall</pre></div>
+<p>It removes only what the install added, and stops if you changed one of those files.</p>
+<p class="note">Do this before you delete the certificate. nginx does not start with a site whose certificate is gone.</p>
+<p>You added these yourself, so remove them yourself if you no longer need them:</p>
+<ul>
+  <li>The certificate: <code>sudo certbot delete --cert-name tunnel.example.com</code></li>
+  <li>The two DNS records</li>
+  <li>The firewall rules for port 7000 and 20000 to 20099</li>
+  <li>The DNS API token, at your provider and in <code>/root/cloudflare.ini</code></li>
+</ul>
+
+<h2 id="safe">Safety</h2>
+<ul>
+  <li>surang is early software and nobody has audited it.</li>
+  <li>A tunnel makes your service public. Use a password, an allow list or a private tunnel for anything that is not meant for everyone.</li>
+  <li>There is one token for each relay. Everyone who has it can open tunnels, so treat it like a password.</li>
+  <li>The connection between your machine and the relay uses TLS 1.3. Visitors to web tunnels use HTTPS. surang does not encrypt what visitors send to TCP and UDP tunnels.</li>
+  <li>The relay sees the traffic it passes on, so run it on a server you trust.</li>
+</ul>
+
+<h2 id="problems">Problems</h2>
+<h3>Visitors see "502"</h3>
+<p>The tunnel is up, but nothing answers on your local port. Start your service, or check the port number.</p>
+<h3>Visitors see "404, no tunnel"</h3>
+<p>No client is using that name now. Check that <code>surang http</code> is still running.</p>
+<h3>The client cannot connect</h3>
+<p>Check that port 7000 is open in the server's firewall: <code>nc -vz tunnel.example.com 7000</code>.</p>
+<h3>A TCP or UDP tunnel does not answer</h3>
+<p>Check that ports 20000 to 20099 are open, for TCP and for UDP. They are separate rules in most firewalls.</p>
+<h3>The install says a port is in use</h3>
+<p>Another program has it. Pick another one with <code>--http-port</code>, <code>--link</code> or <code>--ports</code>.</p>
+<p>Something else? <a href="https://github.com/disolaterX/surang/issues">Open an issue</a>. The <a href="https://github.com/disolaterX/surang/blob/main/docs/design.md">design notes</a> describe the protocol.</p>
+</article>
+</div>
+</div>
+<script src="copy.js"></script>
+</body>
+</html>
