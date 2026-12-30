@@ -27,12 +27,13 @@ fn furnish() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoErr
     std.sys.Env.Test.set("SURANG_TOKEN", TOKEN)
     std.sys.Env.Test.set("SURANG_RELAY", "relay.test")
     std.sys.write_text("/key", TOKEN)?
+    std.sys.write_text("/login", "kim:open:sesame\n")?
 }
 
 test "client commands become tunnels" {
     provide { Desk } {
         furnish()?
-        let web = wanted("http 3000 demo --login kim:open:sesame --allow 10.0.0.0/8 --allow ::1 --limit=5MB --shared --inspect 4040 --host rewrite") ?? fail std.NotFound {}
+        let web = wanted("http 3000 demo --login-file /login --allow 10.0.0.0/8 --allow ::1 --limit=5MB --shared --inspect 4040 --host rewrite") ?? fail std.NotFound {}
         assert web.inspect == .Some(4040) && web.relay_host == "relay.test" && web.token == TOKEN
         assert web.tunnels[0].spec == surang.wire.Spec { kind: .Http, name: "demo", login: "kim:open:sesame", host: "localhost:3000", allow: ["10.0.0.0/8", "::1"], limit: 5_000_000, shared: true }
         let plain = wanted("http 127.0.0.1:80 --relay other:1") ?? fail std.NotFound {}
@@ -60,7 +61,10 @@ test "mistakes say what to do" {
             ("http notaport", "PORT or HOST:PORT"),
             ("http 3000 --nonsense", "surang help http"),
             ("http 3000 --alow 1.1.1.1", "did you mean --allow?"),
-            ("tcp 22 --login a:bbbbbbbb", "unknown option --login"),
+            ("tcp 22 --login-file /login", "unknown option --login-file"),
+            ("http 3000 --login kim:open:sesame", "did you mean --login-file?"),
+            ("http 3000 --login-file /none", "/none"),
+            ("http 3000 --login-file /key", "USER:PASSWORD"),
             ("http 3000 --limit", "--limit SPEED"),
             ("http 3000 --limit --shared", "--limit SPEED"),
             ("http 3000 --shared=yes", "no value"),

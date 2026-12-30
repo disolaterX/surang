@@ -6,6 +6,9 @@ const IDLE_TIME: u64 = 75 * SECOND
 const ANSWER_TIME: u64 = 60 * SECOND
 const LEFT_TIME: u64 = 15 * SECOND
 const STUCK_TIME: u64 = 60 * SECOND
+const GUESSES: u64 = 10
+const GUESS_TIME: u64 = 60 * SECOND
+const MAX_GUESSERS: u64 = 4096
 
 @derive(Copy, Eq)
 priv enum Phase {
@@ -179,7 +182,14 @@ priv fn judge(mut r: Relay, w: u64, input: [u8], ended: bool) -> Verdict fails {
     let who = if forwarded is .Some(text) { (try std.sys.IpAddr.parse_bytes(text)).ok() } else { r.webs[w].ip }
     if !welcome(r, t, who) { return .Page { status: 403, why: "Your address may not visit this tunnel." } }
     let guarded = !r.tunnels[t].spec.login.is_empty()
-    if guarded && !surang.auth.basic_ok(r.fields.find(d, "authorization") ?? b"", r.tunnels[t].spec.login) {
+    if guarded && r.fields.find(d, "authorization") is .Some(given) {
+        let from = guesser(who)
+        if guessed(r, p, from) >= GUESSES { return .Page { status: 429, why: "Too many wrong passwords. Try again in a minute." } }
+        if !surang.auth.basic_ok(given, r.tunnels[t].spec.login) {
+            count_guess(mut r, p, from)
+            return .Page { status: 401, why: "The user name or the password is wrong." }
+        }
+    } else if guarded {
         return .Page { status: 401, why: "This tunnel needs a user name and a password." }
     }
     let scheme = if proxied || r.webs[w].secure { "https" } else { "http" }
@@ -200,6 +210,27 @@ priv fn judge(mut r: Relay, w: u64, input: [u8], ended: bool) -> Verdict fails {
     r.webs[w].repeatable = r.webs[w].body.is_done() && (request.is_head || method == b"GET")
     r.places[p].total += 1
     .Ask { tunnel: t, head: size }
+}
+
+priv fn guesser(who: Option<std.sys.IpAddr>) -> Caller {
+    let addr = match who {
+        .Some(.V4(ip)) => std.sys.SocketAddr.v4(ip, 0)
+        .Some(.V6(ip)) => std.sys.SocketAddr.v6(std.sys.Ipv6Addr { hi: ip.hi, lo: 0 }, 0)
+        .None => std.sys.SocketAddr.unspecified(0)
+    }
+    Caller { addr }
+}
+
+priv fn guessed(r: Relay, p: u64, from: Caller) -> u64 {
+    if r.places[p].guesses.get_cloned(from) is .Some(g) && r.now < g.until { g.count } else { 0 }
+}
+
+priv fn count_guess(mut r: Relay, p: u64, from: Caller) {
+    let known = r.places[p].guesses.get_cloned(from)
+    let g = Guesses { count: 1, until: r.now + GUESS_TIME }
+    if known is .Some(old) && r.now < old.until { g = Guesses { count: old.count + 1, until: old.until } }
+    if known is .None && r.places[p].guesses.len() >= MAX_GUESSERS { r.places[p].guesses.clear() }
+    r.places[p].guesses.insert(from, g)
 }
 
 priv fn same(name: [u8], lit: str) -> bool {

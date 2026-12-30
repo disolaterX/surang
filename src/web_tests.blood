@@ -410,6 +410,42 @@ test "passwords and allow lists are checked before the service hears anything" {
     }
 }
 
+test "ten wrong passwords shut out that address for a minute, and nobody else" {
+    provide { Lab } {
+        with_rig(proxied) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, surang.wire.Spec { login: "kim:open:sesame", ..spec_of(.Http, "demo") })?
+            let cases = [("203.0.113.9", 10u64), ("2001:db8::1", 10u64)]
+            for (from, many) in cases {
+                for n in 0..many + 2 {
+                    let v = visitor(mut b)?
+                    say(mut b, v, knock_as(from, if n == many + 1 { "kim:open:sesame" } else { "kim:guess$n" }))
+                    await_text(mut b, v, if n < many { "HTTP/1.1 401 " } else { "HTTP/1.1 429 " })?
+                }
+            }
+            let near = visitor(mut b)?
+            say(mut b, near, knock_as("2001:db8::2", "kim:open:sesame"))
+            await_text(mut b, near, "HTTP/1.1 429 ")?
+            for from in ["203.0.113.10", "2001:db8:0:1::1"] {
+                let v = visitor(mut b)?
+                say(mut b, v, knock_as(from, "kim:open:sesame"))
+                let _ = await_frame(mut b, mut g, .Open)?
+            }
+            pass_time(mut b, 61, [g.slot])?
+            assert b.relay.places[0].guesses.is_empty()
+            let v = visitor(mut b)?
+            say(mut b, v, knock_as("203.0.113.9", "kim:open:sesame"))
+            let _ = await_frame(mut b, mut g, .Open)?
+            for n in 0..MAX_GUESSERS.to_u32() + 5 { count_guess(mut b.relay, 0, guesser(.Some(.V4(std.sys.Ipv4Addr.from_bits(n))))) }
+            assert b.relay.places[0].guesses.len() <= MAX_GUESSERS
+        } }?
+    }
+}
+
+fn knock_as(from: str, login: str) -> str {
+    "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: $from\r\nAuthorization: Basic ${std.enc.base64_str(login, .Standard)}\r\n\r\n"
+}
+
 test "behind a proxy the last forwarded address decides" {
     provide { Lab } {
         with_rig(proxied) { mut b => try {

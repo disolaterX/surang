@@ -1,0 +1,23 @@
+namespace surang.limits
+
+const RLIMIT_NOFILE: i32 = if std.os.linux() { 7 } else { 8 }
+const WANTED: u64 = if std.os.linux() { 65536 } else { 10240 }
+
+@repr(C) @derive(Copy)
+priv struct Limit {
+    now: u64
+    most: u64
+}
+
+pub extern service Process {
+    priv fn getrlimit(resource: i32, mut limit: Limit) -> i32 fails { std.os.Errno } = "getrlimit"
+    priv fn setrlimit(resource: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+/// Lets this process open more files, one per connection, as far as the system allows.
+pub fn raise_open_files() needs { Process } fails { std.os.Errno } {
+    let limit = Limit { now: 0, most: 0 }
+    let _ = Process.getrlimit(RLIMIT_NOFILE, mut limit)?
+    let wanted = std.num.min(WANTED, limit.most)
+    if wanted > limit.now { let _ = Process.setrlimit(RLIMIT_NOFILE, Limit { now: wanted, most: limit.most })? }
+}

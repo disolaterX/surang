@@ -36,7 +36,7 @@ priv struct Line {
 
 priv fn flags() -> Vec<Flag> {
     [
-        Flag { name: "--login", value: "USER:PASSWORD", help: "ask visitors for a password" },
+        Flag { name: "--login-file", value: "FILE", help: "file with USER:PASSWORD that visitors must give" },
         Flag { name: "--host", value: "NAME|rewrite", help: "Host header for the service; rewrite means its own address" },
         Flag { name: "--allow", value: "CIDR", help: "let only these addresses in; may be repeated" },
         Flag { name: "--limit", value: "SPEED", help: "bytes per second for the whole tunnel, like 5MB" },
@@ -67,7 +67,7 @@ priv fn commands() -> Vec<Command> {
             about: "Give a local web service a public address",
             least: 1,
             most: 2,
-            flags: "--login --host --allow --limit --shared --inspect --relay --token-file --ca",
+            flags: "--login-file --host --allow --limit --shared --inspect --relay --token-file --ca",
         },
         Command {
             name: "tcp",
@@ -153,6 +153,7 @@ priv fn nearest(wrong: str, names: [str]) -> Option<str> {
     let best: Option<str> = .None
     let least = std.num.min(NEAR, wrong.len() / 2) + 1
     for name in names {
+        if wrong.len() > 3 && name.starts_with(wrong) { return .Some(name.clone()) }
         if std.text.damerau_levenshtein(wrong, name, NEAR) is .Some(d) && d < least {
             least = d
             best = .Some(name.clone())
@@ -245,7 +246,7 @@ priv fn tunnel(l: Line, kind: surang.wire.Kind) -> surang.client.Tunnel needs { 
     if kind is .Private { let _ = l.needed("--key-file", "FILE")? }
     for g in l.flags {
         let key = match g.name {
-            "--login" => "login"
+            "--login-file" => "login_file"
             "--host" => "host"
             "--allow" => "allow"
             "--limit" => "limit"
@@ -376,7 +377,7 @@ priv fn understand(args: [str]) -> Order needs { std.sys.Fs, std.sys.Env, std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, tls.awslc.Sys, tls.awslc.Live } {
+    provide { std.sys.Host, std.os.Libc, surang.limits.Process, tls.awslc.Sys, tls.awslc.Live } {
         let order = understand(std.os.args()) catch {
             e => {
                 std.sys.Stdio.eprintln("surang: ${std.text.escape_term_hazards(e.why)}")
@@ -384,8 +385,14 @@ pub fn main() -> u8 {
             }
         }
         match move order {
-            .Relay(options) => surang.relay.run(options)
-            .Client(options) => surang.client.run(options)
+            .Relay(options) => {
+                surang.limits.raise_open_files() ?? ()
+                surang.relay.run(options)
+            }
+            .Client(options) => {
+                surang.limits.raise_open_files() ?? ()
+                surang.client.run(options)
+            }
             .Print(text) => if (try std.sys.Stdio.write_out(text)).is_ok() { 0 } else { 1 }
         }
     }

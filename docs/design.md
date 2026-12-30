@@ -118,7 +118,7 @@ relay. A visitor's own copies, `X-Real-IP` and `Forwarded` are dropped. Behind a
 surang relay --domain tunnel.example.com [--token-file FILE] [--link 0.0.0.0:7000] --cert FILE --key FILE
              [--http 0.0.0.0:80] [--https 0.0.0.0:443] [--behind-proxy] [--ports 20000-20099]
              [--status 127.0.0.1:7001] [--max-streams 256]
-surang http 3000 [NAME] [--login USER:PASSWORD] [--host NAME|rewrite] [--allow CIDR]... [--limit 5MB] [--shared] [--inspect 4040]
+surang http 3000 [NAME] [--login-file FILE] [--host NAME|rewrite] [--allow CIDR]... [--limit 5MB] [--shared] [--inspect 4040]
 surang tcp 22 [PORT] [--allow CIDR]... [--limit 5MB] [--shared]
 surang udp 9000 [PORT] [--allow CIDR]... [--limit 5MB]
 surang private 5432 NAME --key-file FILE

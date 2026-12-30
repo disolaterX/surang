@@ -102,10 +102,8 @@ limit = "5MB"
 
 - A name or port is held for two minutes after its client is gone, then anyone with the token can take it.
 - Everyone with the token can open tunnels. There is one token per relay.
-- `--login` does not slow down guessing, so choose a long password. Other users of your machine can see it in the
-  process list; in `surang.toml` they cannot.
-- Every visitor uses an open file on your machine. macOS allows 256 by default, about 200 visitors at once;
-  `ulimit -n 4096` raises that.
+- `--login-file` names a file that holds `USER:PASSWORD` and that only you can read, like the token and the keys. After
+  ten wrong passwords in a minute an address has to wait for that minute to end.
 - Visitors to TCP and UDP tunnels are not encrypted by surang between them and the relay. HTTPS is.
 
 ## Working on it

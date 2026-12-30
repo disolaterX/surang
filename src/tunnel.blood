@@ -26,7 +26,7 @@ priv fn blank_tunnel() -> Tunnel {
     Tunnel { spec: surang.wire.Spec { kind: .Http }, pace: surang.pace.Pace.new(0, 0) }
 }
 
-priv fn blank_place(r: Relay) -> Place { Place { callers: std.SecureMap.with_key(r.key) } }
+priv fn blank_place(r: Relay) -> Place { Place { callers: std.SecureMap.with_key(r.key), guesses: std.SecureMap.with_key(r.key) } }
 
 priv fn welcome(r: Relay, t: u64, ip: Option<std.sys.IpAddr>) -> bool {
     if r.tunnels[t].allow.len() == 0 { return true }
@@ -219,6 +219,7 @@ priv fn drop_tunnel(mut l: surang.net.Loop, mut r: Relay, t: u64, hold: bool) ne
 priv fn sweep_place(mut r: Relay, p: u64) {
     let now = r.now
     r.places[p].holds.retain { h => h.until > now }
+    r.places[p].guesses.retain { _, g => g.until > now }
     if r.places[p].members.len() == 0 && r.places[p].holds.len() == 0 { remove_place(mut r, p) }
 }
 

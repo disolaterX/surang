@@ -97,7 +97,7 @@ priv fn knows(kind: surang.wire.Kind, key: str) -> bool {
         "allow" | "limit" => !(kind is .Private)
         "shared" => kind is .Http | .Tcp
         "port" => kind is .Tcp | .Udp
-        "login" | "host" => kind is .Http
+        "login_file" | "host" => kind is .Http
         "key_file" => kind is .Private
         _ => false
     }
@@ -108,9 +108,10 @@ pub fn apply(mut t: surang.client.Tunnel, key: str, value: str) needs { std.sys.
     if !knows(t.spec.kind, key) { fail Fault { why: "`$key` is not a setting of this kind of tunnel" } }
     match key {
         "port" => { t.spec.port = parse_port(value)? }
-        "login" => {
-            if surang.auth.login_flaw(value) is .Some(why) { fail Fault { why } }
-            t.spec.login = value.clone()
+        "login_file" => {
+            let login = read_secret(value)?
+            if surang.auth.login_flaw(login) is .Some(why) { fail Fault { why: "the login in $value $why" } }
+            t.spec.login = login
         }
         "host" => { t.spec.host = if value == "rewrite" { t.target() } else { value.clone() } }
         "allow" => {
@@ -170,7 +171,7 @@ priv fn number_or_text(s: Setting) -> str fails { Fault } {
 priv fn texts_of(s: Setting, dir: str) -> Vec<str> needs { std.sys.Env } fails { Fault } {
     match s.key {
         "port" => [number_or_text(s)?]
-        "key_file" => [located(text_of(s)?, dir)]
+        "key_file" | "login_file" => [located(text_of(s)?, dir)]
         "shared" => match s.value {
             .Bool(on) => if on { ["true"] } else { [] }
             _ => fail Fault { line: s.line, why: "`shared` must be true or false" }

@@ -9,7 +9,7 @@ const WHOLE: str = """
 
     [tunnel.demo]
     http = 3000
-    login = "kim:open:sesame"
+    login_file = "demo.login"
     host = "rewrite"
 
     [tunnel.ssh]
@@ -38,6 +38,7 @@ fn furnish() needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoErr
     for dir in ["/work", "/home/kim/.config/surang"] { std.sys.Fs.make_dir_all(dir)? }
     std.sys.write_text("/work/vault.key", "$TOKEN\n")?
     std.sys.write_text("/work/ca.pem", "x")?
+    std.sys.write_text("/work/demo.login", "kim:open:sesame\n")?
 }
 
 test "a whole file is read" {
@@ -80,7 +81,7 @@ test "every mistake names its line" {
             ("[tunnel.a]\nhttp = 80\nallow = [\"203.0.113.0/99\"]", 3, "203.0.113.0/99"),
             ("[tunnel.a]\nhttp = 80\nallow = [7]", 3, "quotes"),
             ("[tunnel.a]\nhttp = 80\nlimit = \"fast\"", 3, "fast"),
-            ("[tunnel.a]\nhttp = 80\nlogin = \"kim\"", 3, "USER:PASSWORD"),
+            ("[tunnel.a]\nhttp = 80\nlogin_file = \"/work/ca.pem\"", 3, "USER:PASSWORD"),
             ("[tunnel.a]\nhttp = 80\nshared = \"yes\"", 3, "true or false"),
             ("[tunnel.a]\nhttp = 80\ntcp = 81", 3, "only one"),
             ("\n[tunnel.a]\nshared = true", 2, "needs one of"),
