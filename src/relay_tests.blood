@@ -1,0 +1,562 @@
+namespace surang.relay
+
+fn two_streams(mut o: Options) { o.max_streams = 2 }
+
+fn cause_or_end(mut b: Rig, mut g: Guest) -> bool needs { Lab } fails { Lost } {
+    for _ in 0..PATIENCE {
+        if has_frame(mut b, mut g, .End)? || has_frame(mut b, mut g, .Reset)? { return true }
+        step(mut b)?
+    }
+    false
+}
+
+fn has_credit(mut b: Rig, mut g: Guest, id: u32) -> bool fails { Lost } {
+    collect(mut b, mut g)?
+    g.frames.any({ f => f.tag == .Credit && f.id == id })
+}
+
+fn await_packet(mut b: Rig, i: u64) -> str needs { Lab } fails { Lost } {
+    let into = std.bytes.Bytes.new()
+    for _ in 0..PATIENCE {
+        if b.far.receive(i, mut into) is .Some(_) { return std.text.from_utf8_lossy(into) }
+        step(mut b)?
+    }
+    fail Lost { what: "no packet came back" }
+}
+
+fn answer_bad_kind(mut b: Rig, mut g: Guest, caller: u64) needs { Lab } fails { Lost } {
+    g.frames.clear()
+    let _ = b.far.send(caller, .None, b"again")
+    let id = await_open(mut b, mut g)?
+    answer(mut b, g, id, "not a packet")
+    await_gone(mut b, g.slot)?
+}
+
+test "a tcp visitor and the service exchange bytes and half-closes" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let open = await_frame(mut b, mut g, .Open)?
+            assert std.text.from_utf8_lossy(open.body).contains("127.0.0.1") && open.id == 2
+            say(mut b, v, "hello")
+            b.far.slots[v].finishing = true
+            assert await_data(mut b, mut g, 2, 5)? == "hello"
+            assert await_frame(mut b, mut g, .End)?.id == 2
+            answer(mut b, g, 2, "good")
+            answer(mut b, g, 2, "bye")
+            finish(mut b, g, 2)
+            await_gone(mut b, v)?
+            assert heard(b, v) == "goodbye"
+            steps(mut b, 5)?
+            assert live_streams(b) == 0 && b.relay.places[0].bytes_in == 5 && b.relay.places[0].bytes_out == 7
+        } }?
+    }
+}
+
+test "a wrong token is refused without a hint and nothing is left of it" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = knock(mut b, SESSION, "another-token-0123456789-0123456789")?
+            let refusal = std.text.from_utf8_lossy(await_frame(mut b, mut g, .Refuse)?.body)
+            assert refusal.contains("wrong token") && !refusal.contains("lab-token")
+            await_gone(mut b, g.slot)?
+            later(mut b, 3)?
+            assert live_links(b) == 0 && b.relay.joining == 0
+            let good = join(mut b, SESSION)?
+            assert !gone(b, good.slot)
+        } }?
+    }
+}
+
+test "garbage closes only the link that sent it" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let good = join(mut b, SESSION)?
+            let plain = dial_at(mut b, b.near.port(0), false)?
+            say(mut b, plain, "GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n")
+            await_gone(mut b, plain)?
+            let early = dial_at(mut b, b.near.port(0), true)?
+            await_bytes(mut b, early, 40)?
+            surang.wire.push_claim(mut b.far.slots[early].tx, 1, spec_of(.Tcp, ""))
+            await_gone(mut b, early)?
+            let bad = join(mut b, OTHER)?
+            b.far.slots[bad.slot].tx.push_bytes(b"\x63\x00\x00\x01\x00\x00\x00\x00x")
+            await_gone(mut b, bad.slot)?
+            assert live_links(b) == 1 && !gone(b, good.slot) && b.relay.joining == 0
+            let _ = claim_ok(mut b, mut good, 1, spec_of(.Tcp, ""))?
+        } }?
+    }
+}
+
+test "a frame from the wrong side or for a stream that never was closes the link" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            for n in 0..9u64 {
+                let g = join(mut b, SESSION)?
+                let _ = claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?
+                match n {
+                    0 => surang.wire.push_challenge(mut b.far.slots[g.slot].tx, [0; 32])
+                    1 => surang.wire.push_welcome(mut b.far.slots[g.slot].tx, surang.wire.Welcome { version: 1, domain: "x" })
+                    2 => surang.wire.push_refuse(mut b.far.slots[g.slot].tx, surang.wire.Refusal { reason: "x", message: "x" })
+                    3 => surang.wire.push_open(mut b.far.slots[g.slot].tx, 2, surang.wire.Opening { tunnel: 1, peer: "x" })
+                    4 => surang.wire.push_granted(mut b.far.slots[g.slot].tx, 1, surang.wire.Grant { address: "x" })
+                    5 => answer(mut b, g, 2, "never opened")
+                    6 => finish(mut b, g, 1)
+                    7 => surang.wire.push_claim(mut b.far.slots[g.slot].tx, 1, spec_of(.Tcp, ""))
+                    _ => surang.wire.push_credit(mut b.far.slots[g.slot].tx, 8, 1)
+                }
+                await_gone(mut b, g.slot)?
+            }
+            steps(mut b, 5)?
+            assert live_links(b) == 0 && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "frames for a finished stream are ignored" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            b.far.close(v)
+            assert cause_or_end(mut b, mut g)?
+            quit(mut b, g, id, .Cancelled)
+            answer(mut b, g, id, "too late")
+            finish(mut b, g, id)
+            surang.wire.push_credit(mut b.far.slots[g.slot].tx, id, 5)
+            steps(mut b, 10)?
+            assert !gone(b, g.slot) && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a silent link is dropped after 45 seconds, one that answers pings stays" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let mute = join(mut b, SESSION)?
+            let alive = join(mut b, OTHER)?
+            for _ in 0..5 {
+                later(mut b, 10)?
+                collect(mut b, mut alive)?
+                for f in alive.frames { if f.tag == .Ping { surang.wire.push_pong(mut b.far.slots[alive.slot].tx, 0) } }
+                alive.frames.clear()
+                steps(mut b, 4)?
+            }
+            await_gone(mut b, mute.slot)?
+            assert !gone(b, alive.slot) && live_links(b) == 1
+        } }?
+    }
+}
+
+test "those who do not log in are few and leave after ten seconds" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let crowd: Vec<u64> = []
+            for _ in 0..60 { crowd.push(dial_at(mut b, b.near.port(0), false)?) }
+            while b.relay.joining < 60 { step(mut b)? }
+            b.relay.joining += MAX_JOINING - 60
+            let extra = dial_at(mut b, b.near.port(0), false)?
+            await_gone(mut b, extra)?
+            b.relay.joining -= MAX_JOINING - 60
+            assert !gone(b, crowd[0])
+            later(mut b, 11)?
+            for i in crowd { await_gone(mut b, i)? }
+            assert b.relay.joining == 0 && live_links(b) == 0
+        } }?
+    }
+}
+
+test "a client that vanishes takes its visitors along and keeps its port reserved" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            answer(mut b, g, id, "half of it")
+            await_text(mut b, v, "half")?
+            vanish(mut b, g)?
+            await_gone(mut b, v)?
+            assert live_streams(b) == 0 && live_links(b) == 0
+            let wanted = surang.wire.Spec { port, ..spec_of(.Tcp, "") }
+            let thief = join(mut b, OTHER)?
+            assert ask_for(mut b, mut thief, 1, wanted)? is .Err("taken")
+            let back = join(mut b, SESSION)?
+            assert port_in(claim_ok(mut b, mut back, 1, spec_of(.Tcp, ""))?)? == port
+            let again = dial_at(mut b, port, false)?
+            let _ = await_open(mut b, mut back)?
+            vanish(mut b, back)?
+            await_gone(mut b, again)?
+            pass_time(mut b, 130, [thief.slot])?
+            assert port_in(claim_ok(mut b, mut thief, 2, wanted)?)? == port
+        } }?
+    }
+}
+
+test "a name belongs to one client until it is released, or logs in again" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            assert claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))? == "https://demo.relay.test"
+            let other = join(mut b, OTHER)?
+            assert ask_for(mut b, mut other, 1, spec_of(.Http, "demo"))? is .Err("taken")
+            assert ask_for(mut b, mut other, 2, surang.wire.Spec { shared: true, ..spec_of(.Http, "demo") })? is .Err("taken")
+            let again = join(mut b, SESSION)?
+            await_gone(mut b, g.slot)?
+            let _ = claim_ok(mut b, mut again, 1, spec_of(.Http, "demo"))?
+            surang.wire.push_release(mut b.far.slots[again.slot].tx, 1)
+            steps(mut b, 10)?
+            let _ = claim_ok(mut b, mut other, 3, spec_of(.Http, "demo"))?
+            let random = claim_ok(mut b, mut other, 4, spec_of(.Http, ""))?
+            assert random.len() == "https://demo.relay.test".len() + 6
+        } }?
+    }
+}
+
+test "ports outside the range, and more tunnels than ports, are denied" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let last = b.relay.options.last_port
+            assert ask_for(mut b, mut g, 1, surang.wire.Spec { port: last + 1, ..spec_of(.Tcp, "") })? is .Err("port")
+            assert ask_for(mut b, mut g, 2, surang.wire.Spec { port: last + 1, ..spec_of(.Udp, "") })? is .Err("port")
+            let _ = claim_ok(mut b, mut g, 3, surang.wire.Spec { port: last, ..spec_of(.Tcp, "") })?
+            assert ask_for(mut b, mut g, 4, surang.wire.Spec { port: last, ..spec_of(.Tcp, "") })? is .Err("taken")
+            let _ = claim_ok(mut b, mut g, 5, surang.wire.Spec { port: last, ..spec_of(.Udp, "") })?
+            for id in 6..13u32 { let _ = claim_ok(mut b, mut g, id, spec_of(.Tcp, ""))? }
+            assert ask_for(mut b, mut g, 14, spec_of(.Tcp, ""))? is .Err("full")
+        } }?
+    }
+}
+
+test "a refused stream closes its visitor" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            quit(mut b, g, id, .Refused)
+            await_gone(mut b, v)?
+            assert heard(b, v).is_empty() && live_streams(b) == 0 && !gone(b, g.slot)
+        } }?
+    }
+}
+
+test "a visitor that does not read holds up nobody else" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let slow = dial_at(mut b, port, false)?
+            b.stalled.push(slow)
+            let first = await_open(mut b, mut g)?
+            let quick = dial_at(mut b, port, false)?
+            let second = await_open(mut b, mut g)?
+            let block = "x".repeat(32000)
+            let budget: u64 = 65536
+            let sent: u64 = 0
+            for _ in 0..400 {
+                collect(mut b, mut g)?
+                for f in g.frames { if f.tag == .Credit && f.id == first { budget += std.bytes.load_u32_be(f.body, 0).to_u64() } }
+                g.frames.retain { f => f.tag != .Credit || f.id != first }
+                while budget >= block.len() {
+                    answer(mut b, g, first, block)
+                    budget -= block.len()
+                    sent += block.len()
+                }
+                step(mut b)?
+            }
+            let stuck = sent
+            steps(mut b, 50)?
+            assert !has_credit(mut b, mut g, first)? && b.near.slots.len() > 0
+            answer(mut b, g, second, "quick answer")
+            await_text(mut b, quick, "quick answer")?
+            b.stalled.clear()
+            await_bytes(mut b, slow, stuck)?
+            assert b.far.slots[slow].rx.len() == stuck
+        } }?
+    }
+}
+
+test "a client that sends more than its credit loses the link" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            b.stalled.push(v)
+            for _ in 0..3 { answer(mut b, g, id, "x".repeat(32768)) }
+            await_gone(mut b, g.slot)?
+            b.stalled.clear()
+            await_gone(mut b, v)?
+            assert live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a tunnel serves only as many visitors as the relay allows" {
+    provide { Lab } {
+        with_rig(two_streams) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let one = dial_at(mut b, port, false)?
+            let _ = await_open(mut b, mut g)?
+            let two = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            let three = dial_at(mut b, port, false)?
+            await_gone(mut b, three)?
+            quit(mut b, g, id, .Cancelled)
+            await_gone(mut b, two)?
+            let four = dial_at(mut b, port, false)?
+            let _ = await_open(mut b, mut g)?
+            assert !gone(b, one) && !gone(b, four)
+        } }?
+    }
+}
+
+test "an address off the list reaches nobody, over tcp or udp" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let closed: Vec<str> = ["203.0.113.0/24"]
+            let tcp = port_in(claim_ok(mut b, mut g, 1, surang.wire.Spec { allow: closed.clone(), ..spec_of(.Tcp, "") })?)?
+            let udp = port_in(claim_ok(mut b, mut g, 2, surang.wire.Spec { allow: closed.clone(), ..spec_of(.Udp, "") })?)?
+            let open = port_in(claim_ok(mut b, mut g, 3, surang.wire.Spec { allow: ["127.0.0.0/8"], ..spec_of(.Tcp, "") })?)?
+            let v = dial_at(mut b, tcp, false)?
+            await_gone(mut b, v)?
+            let p = caller_at(mut b, udp)?
+            let _ = b.far.send(p, .None, b"hello")
+            steps(mut b, 30)?
+            assert !has_frame(mut b, mut g, .Open)? && live_streams(b) == 0
+            let _ = dial_at(mut b, open, false)?
+            let _ = await_open(mut b, mut g)?
+        } }?
+    }
+}
+
+test "packets go to the service and back to the visitor who asked" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Udp, ""))?)?
+            let one = caller_at(mut b, port)?
+            let two = caller_at(mut b, port)?
+            let _ = b.far.send(one, .None, b"from one")
+            let first = await_frame(mut b, mut g, .Packet)?
+            let _ = b.far.send(two, .None, b"from two")
+            let second = await_frame(mut b, mut g, .Packet)?
+            assert first.body == b"from one" && second.body == b"from two" && first.id != second.id
+            let _ = surang.wire.push_packet(mut b.far.slots[g.slot].tx, second.id, b"to two")
+            let _ = surang.wire.push_packet(mut b.far.slots[g.slot].tx, first.id, b"to one")
+            assert await_packet(mut b, one)? == "to one" && await_packet(mut b, two)? == "to two"
+            let _ = b.far.send(one, .None, b"")
+            assert await_frame(mut b, mut g, .Packet)?.id == first.id
+            pass_time(mut b, 70, [g.slot])?
+            assert await_frame(mut b, mut g, .Reset)?.id != 0 && live_streams(b) == 0
+            answer_bad_kind(mut b, mut g, one)?
+        } }?
+    }
+}
+
+test "a udp tunnel serves at most 1024 visitors" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Udp, ""))?
+            for n in 0..1030u32 {
+                let ip = std.sys.Ipv4Addr.from_bits(0x0a00_0000 + n)
+                packet_up(mut b.near, mut b.relay, 0, Caller { addr: std.sys.SocketAddr.v4(ip, 5) }, b"x")
+                if n % 100 == 0 { step(mut b)? }
+            }
+            assert live_streams(b) == MAX_CALLERS && b.relay.places[0].callers.len() == MAX_CALLERS
+        } }?
+    }
+}
+
+test "packets are dropped, not queued, while the link is full" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Udp, ""))?
+            let caller = Caller { addr: std.sys.SocketAddr.localhost(5) }
+            let big = std.bytes.Bytes.zeroed(60000)
+            for _ in 0..200 { packet_up(mut b.near, mut b.relay, 0, caller, big) }
+            let slot = b.relay.links[b.relay.tunnels[0].link].slot
+            assert b.near.backlog(slot) < PACKET_LIMIT + 70000
+            steps(mut b, 30)?
+            assert b.near.backlog(slot) == 0 && !gone(b, g.slot)
+        } }?
+    }
+}
+
+test "a private tunnel opens with its key and carries both directions" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let key = "0123456789-0123456789-0123456789"
+            assert claim_ok(mut b, mut g, 1, surang.wire.Spec { key: key.clone(), ..spec_of(.Private, "vault") })? == "vault"
+            let h = join(mut b, OTHER)?
+            let wrong = surang.auth.reach_proof("a-wrong-key-0123456789-0123456789", h.challenge, "vault")
+            surang.wire.push_reach(mut b.far.slots[h.slot].tx, 1, surang.wire.Reaching { name: "vault", proof: wrong.clone() })
+            assert cause_in(await_frame(mut b, mut h, .Reset)?)? == .Denied
+            surang.wire.push_reach(mut b.far.slots[h.slot].tx, 3, surang.wire.Reaching { name: "nothing", proof: wrong.clone() })
+            assert cause_in(await_frame(mut b, mut h, .Reset)?)? == .Unreachable
+            assert !has_frame(mut b, mut g, .Open)?
+            let proof = surang.auth.reach_proof(key, h.challenge, "vault")
+            surang.wire.push_reach(mut b.far.slots[h.slot].tx, 5, surang.wire.Reaching { name: "vault", proof })
+            let big = "0123456789".repeat(6000)
+            answer(mut b, h, 5, big)
+            finish(mut b, h, 5)
+            let id = await_open(mut b, mut g)?
+            assert await_data(mut b, mut g, id, big.len())? == big
+            assert await_frame(mut b, mut h, .Credit)?.id == 5
+            let _ = await_frame(mut b, mut g, .End)?
+            answer(mut b, g, id, "and back")
+            finish(mut b, g, id)
+            assert await_data(mut b, mut h, 5, 8)? == "and back"
+            let _ = await_frame(mut b, mut h, .End)?
+            assert live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a private stream that waits for credit goes on when credit comes" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let key = "0123456789-0123456789-0123456789"
+            let _ = claim_ok(mut b, mut g, 1, surang.wire.Spec { key: key.clone(), ..spec_of(.Private, "vault") })?
+            let proof = surang.auth.reach_proof(key, g.challenge, "vault")
+            surang.wire.push_reach(mut b.far.slots[g.slot].tx, 1, surang.wire.Reaching { name: "vault", proof })
+            answer(mut b, g, 1, "a".repeat(60000))
+            let id = await_open(mut b, mut g)?
+            let _ = await_frame(mut b, mut g, .Credit)?
+            answer(mut b, g, 1, "b".repeat(50000))
+            finish(mut b, g, 1)
+            assert await_data(mut b, mut g, id, 65536)?.len() == 65536
+            steps(mut b, 20)?
+            assert !has_frame(mut b, mut g, .Data)? && !has_frame(mut b, mut g, .End)?
+            surang.wire.push_credit(mut b.far.slots[g.slot].tx, id, 65536)
+            assert await_data(mut b, mut g, id, 110000 - 65536)?.ends_with("bbb")
+            let _ = await_frame(mut b, mut g, .End)?
+            quit(mut b, g, id, .Cancelled)
+            assert await_frame(mut b, mut g, .Reset)?.id == 1 && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a limit holds for both directions of a tunnel together" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, surang.wire.Spec { limit: 1_000_000, ..spec_of(.Tcp, "") })?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            b.far.slots[v].tx.push_str("u".repeat(4_000_000))
+            let budget: u64 = 65536
+            let block = "d".repeat(8192)
+            let began = b.relay.now
+            let base = b.relay.places[0].bytes_in + b.relay.places[0].bytes_out
+            for _ in 0..2000 {
+                collect(mut b, mut g)?
+                let up: u64 = 0
+                for f in g.frames {
+                    if f.tag == .Credit { budget += std.bytes.load_u32_be(f.body, 0).to_u64() }
+                    if f.tag == .Data { up += f.body.len() }
+                }
+                g.frames.clear()
+                if up > 0 { surang.wire.push_credit(mut b.far.slots[g.slot].tx, id, up.to_u32()) }
+                while budget >= block.len() {
+                    answer(mut b, g, id, block)
+                    budget -= block.len()
+                }
+                step(mut b)?
+            }
+            let seconds = (b.relay.now - began) / MS
+            let moved = b.relay.places[0].bytes_in + b.relay.places[0].bytes_out - base
+            assert moved >= seconds * 900 && moved <= seconds * 1000 + 300_000
+            assert b.relay.places[0].bytes_in > 100_000 && b.relay.places[0].bytes_out > 100_000
+        } }?
+    }
+}
+
+test "a renewed certificate is used, a broken one is not" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let old = join(mut b, SESSION)?
+            std.sys.write_text(b.cert, "nonsense") catch { _ => fail Lost { what: "writing" } }
+            pass_time(mut b, 70, [old.slot])?
+            assert b.relay.cert.view_of() == b"nonsense"
+            let still = join(mut b, OTHER)?
+            std.sys.write_text(b.cert, surang.net.TEST_CHAIN) catch { _ => fail Lost { what: "writing" } }
+            pass_time(mut b, 70, [old.slot, still.slot])?
+            assert b.relay.cert.len() > 100
+            assert !gone(b, old.slot)
+            assert !gone(b, still.slot)
+            let _ = join(mut b, "0".repeat(32))?
+        } }?
+    }
+}
+
+test "a stream that is warm moves bytes without allocating" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let port = port_in(claim_ok(mut b, mut g, 1, spec_of(.Tcp, ""))?)?
+            let v = dial_at(mut b, port, false)?
+            let id = await_open(mut b, mut g)?
+            let block = "z".repeat(32768)
+            let early: u64 = 0
+            let budget: u64 = 65536
+            let reply = "w".repeat(16000)
+            let total: u64 = 0
+            for n in 0..900u64 {
+                if n == 500 { early = b.allocs }
+                b.far.slots[v].tx.push_str(block)
+                collect(mut b, mut g)?
+                let up: u64 = 0
+                for f in g.frames {
+                    if f.tag == .Data { up += f.body.len() }
+                    if f.tag == .Credit { budget += std.bytes.load_u32_be(f.body, 0).to_u64() }
+                }
+                g.frames.clear()
+                total += up
+                if up > 0 { surang.wire.push_credit(mut b.far.slots[g.slot].tx, id, up.to_u32()) }
+                if budget >= reply.len() {
+                    answer(mut b, g, id, reply)
+                    budget -= reply.len()
+                }
+                step(mut b)?
+                forget(mut b, v)
+            }
+            assert total > 10_000_000
+            std.test.assert_msg(b.allocs - early < 10, "${b.allocs - early} allocations in 400 turns")
+        } }?
+    }
+}
+
+fn start_error(tweak: fn(mut Options) -> ()) -> str needs { Lab } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("surang")?
+    let result = try run_rig(dir.path(), tweak) { mut _b => try { fail Lost { what: "it started" } } }
+    std.r#test.TempDir.close_quiet(move dir)
+    if result is .Err(Lost { what }) { what.clone() } else { "" }
+}
+
+test "a relay that cannot start says why" {
+    provide { Lab } {
+        let taken = start_error({ mut o =>
+            o.http = .Some(std.sys.SocketAddr.localhost(o.first_port))
+            o.https = o.http
+        })?
+        assert taken.starts_with("cannot listen on 127.0.0.1:") && taken.ends_with(": the address is already in use")
+        assert start_error({ mut o => o.cert = "/nowhere/cert.pem" })? == "cannot read /nowhere/cert.pem: no such file"
+        let mixed = start_error({ mut o => o.cert = o.key.clone() })?
+        assert mixed.starts_with("cannot use ") && !mixed.contains("PRIVATE")
+    }
+}

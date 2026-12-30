@@ -1,0 +1,459 @@
+namespace surang.relay
+
+const HEAD_READ: u64 = 65536
+const HEAD_TIME: u64 = 15 * SECOND
+const IDLE_TIME: u64 = 75 * SECOND
+const ANSWER_TIME: u64 = 60 * SECOND
+const LEFT_TIME: u64 = 15 * SECOND
+
+@derive(Copy, Eq)
+priv enum Phase {
+    Shaking
+    Idle
+    Head
+    Busy
+    Leaving
+}
+
+priv struct Web {
+    live: bool = false
+    slot: u64 = 0
+    secure: bool = false
+    status: bool = false
+    ip: Option<std.sys.IpAddr> = .None
+    who: Option<std.sys.IpAddr> = .None
+    phase: Phase = .Shaking
+    deadline: u64 = 0
+    scan: surang.http.Scan
+    request: Option<surang.http.Request> = .None
+    body: surang.http.Body
+    up: std.bytes.Bytes
+    up_sent: u64 = 0
+    repeatable: bool = false
+    reused: bool = false
+    place: u64 = 0
+    tunnel: u64 = 0
+    stream: Option<u64> = .None
+    partial: std.bytes.Bytes
+    answer_scan: surang.http.Scan
+    answer: Option<surang.http.Body> = .None
+    lasting: bool = false
+    done: bool = false
+    at: u64 = 0
+}
+
+priv enum Verdict {
+    Wait
+    Leave
+    Page { status: u16, why: str }
+    Ask { tunnel: u64, head: u64 }
+    Report { path: str }
+}
+
+priv fn blank_web() -> Web {
+    let none = surang.http.Body.new(.Empty)
+    Web { scan: surang.http.Scan.new(), body: none, up: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new(), answer_scan: surang.http.Scan.new() }
+}
+
+priv fn greet_web(mut l: surang.net.Loop, mut r: Relay, v: u64, secure: bool, status: bool) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    if r.webs.len() - r.free_webs.len() >= MAX_WEBS {
+        l.close(v)
+        return
+    }
+    let fresh = Web { live: true, slot: v, secure, status, ip: l.peer(v), deadline: r.now + LOGIN_TIME, ..blank_web() }
+    let w = r.free_webs.try_pop() ?? r.webs.len()
+    if w == r.webs.len() { r.webs.push(move fresh) } else { r.webs[w] = move fresh }
+    cast(mut r, v, .Web(w))
+}
+
+priv fn forget_web(mut r: Relay, w: u64) {
+    r.webs[w] = blank_web()
+    r.free_webs.push(w)
+}
+
+priv fn drop_web(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if r.webs[w].stream is .Some(s) { reset(mut l, mut r, s, .Cancelled) }
+    hang_up(mut l, mut r, r.webs[w].slot)
+    forget_web(mut r, w)
+}
+
+priv fn leave(mut l: surang.net.Loop, mut r: Relay, w: u64) {
+    if r.webs[w].stream is .Some(s) {
+        r.webs[w].stream = .None
+        reset(mut l, mut r, s, .Cancelled)
+    }
+    let v = r.webs[w].slot
+    r.webs[w].phase = .Leaving
+    r.webs[w].deadline = r.now + LINGER
+    l.slots[v].rx.clear()
+    l.slots[v].finishing = true
+    mark(mut r, v)
+}
+
+priv fn page(mut l: surang.net.Loop, mut r: Relay, w: u64, status: u16, why: str) {
+    let is_head = if r.webs[w].request is .Some(request) { request.is_head } else { false }
+    let challenge = if status == 401 { "Basic realm=\"surang\", charset=\"UTF-8\"" } else { "" }
+    surang.http.write_page(mut l.slots[r.webs[w].slot].tx, surang.http.Reply { status, challenge, is_head }, why)
+    leave(mut l, mut r, w)
+}
+
+priv fn complaint(status: u16) -> str {
+    match status {
+        413 => "The request is larger than this relay accepts."
+        431 => "The request has too many or too long header fields."
+        501 => "This relay does not support that kind of request."
+        505 => "This relay speaks HTTP/1.0 and HTTP/1.1."
+        502 => "The service behind this tunnel sent an answer that is not valid HTTP."
+        _ => "The request is not valid HTTP."
+    }
+}
+
+priv fn web_event(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    let v = r.webs[w].slot
+    if l.slots[v].opening { return }
+    let busy = r.webs[w].phase == .Busy
+    if !busy || body_done(r, w) { l.fill(v, HEAD_READ) }
+    if l.slots[v].broken {
+        drop_web(mut l, mut r, w)
+        return
+    }
+    mark(mut r, v)
+    if busy {
+        push_request(mut l, mut r, w)
+        return
+    }
+    if r.webs[w].phase == .Leaving {
+        l.slots[v].rx.clear()
+        if l.has_more(v) { r.later.push(v) }
+        return
+    }
+    if r.webs[w].phase == .Shaking || (r.webs[w].phase == .Idle && !l.slots[v].rx.is_empty()) {
+        r.webs[w].phase = .Head
+        r.webs[w].deadline = r.now + HEAD_TIME
+    }
+    read_head(mut l, mut r, w)
+}
+
+priv fn body_done(r: Relay, w: u64) -> bool { r.webs[w].body.is_done() }
+
+priv fn read_head(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let v = r.webs[w].slot
+    let rx = std.mem.replace(mut l.slots[v].rx, std.bytes.Bytes.new())
+    let verdict = judge(mut r, w, rx, l.slots[v].ended) catch {
+        surang.http.Refused { status } => .Page { status, why: complaint(status) }
+    }
+    if verdict is .Ask { head, .. } { rx.consume(head) }
+    l.slots[v].rx = move rx
+    match verdict {
+        .Wait => {}
+        .Leave => leave(mut l, mut r, w)
+        .Page { status, why } => page(mut l, mut r, w, status, why)
+        .Report { path } => {
+            write_report(mut l.slots[v].tx, r, w, path)
+            leave(mut l, mut r, w)
+        }
+        .Ask { tunnel, .. } => ask(mut l, mut r, w, tunnel, false)
+    }
+}
+
+priv fn judge(mut r: Relay, w: u64, input: [u8], ended: bool) -> Verdict fails { surang.http.Refused } {
+    let .Some(size) = r.webs[w].scan.find_end(input)? else {
+        return if ended { .Leave } else { .Wait }
+    }
+    let d = input[0..size]
+    let request = surang.http.parse_request(d, mut r.fields)?
+    r.webs[w].request = .Some(request)
+    if r.webs[w].status {
+        if !request.is_head && request.method.of(d) != b"GET" { return .Page { status: 405, why: "This page can only be read." } }
+        return .Report { path: std.bytes.to_str(request.target.of(d)) ?? "" }
+    }
+    let label = surang.http.label_under(request.host.of(d), r.options.domain) ?? b""
+    let name = std.text.ascii_lower_str(std.bytes.to_str(label) ?? "")
+    let found = if name.is_empty() { Option<u64>.None } else { r.names.get_cloned_str(name) }
+    let .Some(p) = found else { return .Page { status: 404, why: "There is no tunnel with this name." } }
+    let .Some(t) = pick(mut r, p) else { return .Page { status: 502, why: "The client of this tunnel is not connected." } }
+    let proxied = r.options.behind_proxy
+    let forwarded = if proxied { last_forwarded(r.fields, d) } else { Option<[u8]>.None }
+    let who = if forwarded is .Some(text) { (try std.sys.IpAddr.parse_bytes(text)).ok() } else { r.webs[w].ip }
+    if !welcome(r, t, who) { return .Page { status: 403, why: "Your address may not visit this tunnel." } }
+    let guarded = !r.tunnels[t].spec.login.is_empty()
+    if guarded && !surang.auth.basic_ok(r.fields.find(d, "authorization") ?? b"", r.tunnels[t].spec.login) {
+        return .Page { status: 401, why: "This tunnel needs a user name and a password." }
+    }
+    let scheme = if proxied || r.webs[w].secure { "https" } else { "http" }
+    let chained = forwarded is .Some(_)
+    let address = ip_text(who)
+    r.webs[w].up.clear()
+    surang.http.rewrite_request(d, r.fields, request, r.tunnels[t].spec.host, mut r.webs[w].up, { name =>
+        (guarded && same(name, "authorization")) || if proxied { same(name, "x-forwarded-proto") || same(name, "x-forwarded-host") } else { surang.http.is_forwarding(name) }
+    }, { mut out =>
+        if !chained { surang.http.push_field(mut out, "X-Forwarded-For", address) }
+        surang.http.push_field(mut out, "X-Forwarded-Proto", scheme)
+        surang.http.push_field(mut out, "X-Forwarded-Host", request.host.of(d))
+    })
+    let method = request.method.of(d)
+    r.webs[w].who = who
+    r.webs[w].place = p
+    r.webs[w].body = surang.http.Body.new(request.framing)
+    r.webs[w].repeatable = r.webs[w].body.is_done() && (request.is_head || method == b"GET")
+    r.places[p].total += 1
+    .Ask { tunnel: t, head: size }
+}
+
+priv fn same(name: [u8], lit: str) -> bool {
+    name.len() == lit.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), lit)
+}
+
+priv fn last_forwarded(fields: surang.http.Fields, d: [u8]) -> Option<[u8]> from { d } {
+    let last: Option<[u8]> = .None
+    for i in 0..fields.len() {
+        if same(fields.name(d, i), "x-forwarded-for") { last = .Some(fields.value(d, i)) }
+    }
+    let .Some(all) = last else { return .None }
+    let from: u64 = 0
+    for i in 0..all.len() { if all[i] == ',' { from = i + 1 } }
+    .Some(std.bytes.trim_ascii(all[from..]))
+}
+
+priv fn ask(mut l: surang.net.Loop, mut r: Relay, w: u64, t: u64, fresh: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let kept = if fresh { Option<u64>.None } else { r.tunnels[t].idle.try_pop() }
+    if kept is .None && full(r, t) {
+        if r.tunnels[t].idle.try_pop() is .Some(old) { reset(mut l, mut r, old, .Cancelled) }
+    }
+    let s = kept ?? {
+        let opened = if full(r, t) { Option<u64>.None } else { open_stream(mut l, mut r, t, .Web(w), ip_text(r.webs[w].who)) }
+        let .Some(s) = opened else {
+            page(mut l, mut r, w, 503, "This tunnel has too many visitors right now.")
+            return
+        }
+        s
+    }
+    r.streams[s].mate = .Web(w)
+    r.webs[w].phase = .Busy
+    r.webs[w].tunnel = t
+    r.webs[w].stream = .Some(s)
+    r.webs[w].reused = kept is .Some(_)
+    r.webs[w].up_sent = 0
+    r.webs[w].partial.clear()
+    r.webs[w].answer_scan = surang.http.Scan.new()
+    r.webs[w].answer = .None
+    r.webs[w].done = false
+    r.webs[w].at = r.now
+    push_request(mut l, mut r, w)
+}
+
+priv fn push_request(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let .Some(s) = r.webs[w].stream else { return }
+    let v = r.webs[w].slot
+    let from = r.webs[w].up_sent
+    if from < r.webs[w].up.len() {
+        let up = std.mem.replace(mut r.webs[w].up, std.bytes.Bytes.new())
+        let sent = send_up(mut l, mut r, s, up.view_of()[from..])
+        r.webs[w].up_sent += sent
+        let whole = from + sent == up.len()
+        r.webs[w].up = move up
+        if !whole { return }
+    }
+    if body_done(r, w) { return }
+    l.fill(v, VISITOR_READ)
+    if l.slots[v].broken {
+        drop_web(mut l, mut r, w)
+        return
+    }
+    let rx = std.mem.replace(mut l.slots[v].rx, std.bytes.Bytes.new())
+    let result = try push_body(mut l, mut r, w, s, rx)
+    let sent = if result is .Ok(n) { n } else { 0 }
+    rx.consume(sent)
+    let waiting = !rx.is_empty()
+    l.slots[v].rx = move rx
+    if sent > 0 { r.webs[w].at = r.now }
+    if result is .Err(surang.http.Refused { status }) {
+        if r.webs[w].answer is .None { page(mut l, mut r, w, status, complaint(status)) } else { leave(mut l, mut r, w) }
+    } else if body_done(r, w) || waiting {
+        return
+    } else if l.slots[v].ended {
+        drop_web(mut l, mut r, w)
+    } else if l.has_more(v) {
+        r.later.push(v)
+    }
+}
+
+priv fn push_body(mut l: surang.net.Loop, mut r: Relay, w: u64, s: u64, input: [u8]) -> u64 fails { surang.http.Refused } {
+    let whole = r.webs[w].body
+    let size = whole.take(input)?
+    let sent = send_up(mut l, mut r, s, input[0..size])
+    if sent == size {
+        r.webs[w].body = whole
+    } else {
+        let _ = r.webs[w].body.take(input[0..sent])?
+    }
+    sent
+}
+
+priv fn take_answer(mut l: surang.net.Loop, mut r: Relay, w: u64, s: u64, data: [u8]) {
+    r.webs[w].at = r.now
+    let v = r.webs[w].slot
+    mark(mut r, v)
+    let at: u64 = 0
+    while at < data.len() {
+        if r.webs[w].answer is .Some(so_far) {
+            let body = so_far
+            if body.is_done() {
+                r.webs[w].lasting = false
+                return
+            }
+            let size = body.take(data[at..]) catch {
+                surang.http.Refused { .. } => {
+                    leave(mut l, mut r, w)
+                    return
+                }
+            }
+            l.slots[v].tx.push_bytes(data[at..at + size])
+            at += size
+            r.webs[w].answer = .Some(body)
+            r.webs[w].done = body.is_done()
+        } else {
+            let seen = read_answer(mut l, mut r, w, data[at..]) catch {
+                surang.http.Refused { .. } => {
+                    page(mut l, mut r, w, 502, complaint(502))
+                    return
+                }
+            }
+            let .Some(seen) = seen else { return }
+            at += seen.bytes
+            if seen.upgrade {
+                go_raw(mut l, mut r, w, s, data[at..])
+                return
+            }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct Seen { bytes: u64, upgrade: bool }
+
+priv fn read_answer(mut l: surang.net.Loop, mut r: Relay, w: u64, data: [u8]) -> Option<Seen> fails { surang.http.Refused } {
+    let .Some(request) = r.webs[w].request else { fail surang.http.Refused { status: 502 } }
+    let partial = std.mem.replace(mut r.webs[w].partial, std.bytes.Bytes.new())
+    let had = partial.len()
+    if had > 0 { partial.push_bytes(data) }
+    let input = if had > 0 { partial.view_of() } else { data }
+    let .Some(size) = r.webs[w].answer_scan.find_end(input)? else {
+        if had == 0 { partial.push_bytes(data) }
+        r.webs[w].partial = move partial
+        return .None
+    }
+    let response = surang.http.parse_response(input[0..size], request, mut r.fields)?
+    l.slots[r.webs[w].slot].tx.push_bytes(input[0..size])
+    r.webs[w].answer_scan = surang.http.Scan.new()
+    if response.upgrade {
+        if r.webs[w].up_sent < r.webs[w].up.len() { fail surang.http.Refused { status: 502 } }
+    } else if response.status >= 200 {
+        let body = surang.http.Body.new(response.framing)
+        r.webs[w].answer = .Some(body)
+        r.webs[w].lasting = response.keep_alive
+        r.webs[w].done = body.is_done()
+    }
+    .Some(Seen { bytes: size - had, upgrade: response.upgrade })
+}
+
+priv fn go_raw(mut l: surang.net.Loop, mut r: Relay, w: u64, s: u64, rest: [u8]) {
+    let v = r.webs[w].slot
+    l.slots[v].tx.push_bytes(rest)
+    r.streams[s].mate = .Raw(v)
+    r.streams[s].upgraded = true
+    r.roles[v] = .Raw(s)
+    forget_web(mut r, w)
+    r.later.push(v)
+}
+
+priv fn end_answer(mut l: surang.net.Loop, mut r: Relay, w: u64, s: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    tell_end(mut l, mut r, s)
+    close_stream(mut r, s)
+    lose_answer(mut l, mut r, w, false)
+}
+
+priv fn lose_answer(mut l: surang.net.Loop, mut r: Relay, w: u64, refused: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    r.webs[w].stream = .None
+    if r.webs[w].done {
+        mark(mut r, r.webs[w].slot)
+    } else if r.webs[w].answer is .Some(_) {
+        leave(mut l, mut r, w)
+    } else if second_choice(mut r, w, refused) is .Some(t) {
+        r.webs[w].repeatable = false
+        ask(mut l, mut r, w, t, true)
+    } else {
+        page(mut l, mut r, w, 502, "The service behind this tunnel does not answer.")
+    }
+}
+
+priv fn second_choice(mut r: Relay, w: u64, refused: bool) -> Option<u64> {
+    if !r.webs[w].repeatable || !(refused || r.webs[w].reused) { return .None }
+    let old = r.webs[w].tunnel
+    let t = pick(mut r, r.webs[w].place)?
+    if t == old { return if refused { .None } else { .Some(t) } }
+    let alike = r.tunnels[t].spec.host == r.tunnels[old].spec.host && r.tunnels[t].spec.login == r.tunnels[old].spec.login
+    if alike && welcome(r, t, r.webs[w].who) { .Some(t) } else { .None }
+}
+
+priv fn flush_web(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let v = r.webs[w].slot
+    let gone = l.flush(v)
+    if gone > 0 {
+        r.webs[w].at = r.now
+        if r.webs[w].stream is .Some(s) { drained(mut l, mut r, s, gone) }
+    }
+    if l.slots[v].broken || (r.webs[w].phase == .Leaving && l.slots[v].shut && l.slots[v].ended) {
+        drop_web(mut l, mut r, w)
+    } else if r.webs[w].phase == .Busy && r.webs[w].done && l.slots[v].tx.is_empty() {
+        finish_answer(mut l, mut r, w)
+    }
+}
+
+priv fn finish_answer(mut l: surang.net.Loop, mut r: Relay, w: u64) {
+    let v = r.webs[w].slot
+    let keep = if r.webs[w].request is .Some(request) { request.keep_alive } else { false }
+    let clean = r.webs[w].lasting && body_done(r, w) && r.webs[w].up_sent == r.webs[w].up.len()
+    if clean && r.webs[w].stream is .Some(s) && r.streams[s].pending.is_empty() {
+        r.webs[w].stream = .None
+        r.streams[s].mate = .Nobody
+        r.streams[s].at = r.now
+        r.tunnels[r.streams[s].tunnel].idle.push(s)
+    }
+    if !clean || !keep {
+        leave(mut l, mut r, w)
+        return
+    }
+    if r.webs[w].stream is .Some(s) {
+        r.webs[w].stream = .None
+        reset(mut l, mut r, s, .Cancelled)
+    }
+    r.webs[w].phase = .Idle
+    r.webs[w].deadline = r.now + IDLE_TIME
+    r.webs[w].scan = surang.http.Scan.new()
+    r.webs[w].request = .None
+    if !l.slots[v].rx.is_empty() || l.has_more(v) || l.slots[v].ended { r.later.push(v) }
+}
+
+priv fn sweep_web(mut l: surang.net.Loop, mut r: Relay, w: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let v = r.webs[w].slot
+    let late = r.now >= r.webs[w].deadline
+    let quiet = r.now - r.webs[w].at
+    match r.webs[w].phase {
+        .Shaking | .Idle | .Leaving => if late { drop_web(mut l, mut r, w) } else { l.rest(v) }
+        .Head => if late {
+            if l.slots[v].rx.is_empty() { drop_web(mut l, mut r, w) } else { page(mut l, mut r, w, 408, "The request took too long to arrive.") }
+        }
+        .Busy => if r.webs[w].answer is .None && quiet >= ANSWER_TIME {
+            if body_done(r, w) {
+                page(mut l, mut r, w, 504, "The service behind this tunnel took too long to answer.")
+            } else {
+                page(mut l, mut r, w, 408, "The request took too long to arrive.")
+            }
+        } else if l.slots[v].ended && quiet >= LEFT_TIME {
+            drop_web(mut l, mut r, w)
+        } else if quiet >= SWEEP {
+            l.rest(v)
+        }
+    }
+}

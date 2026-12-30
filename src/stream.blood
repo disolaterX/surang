@@ -1,0 +1,328 @@
+namespace surang.relay
+
+const UDP_IDLE: u64 = 60 * SECOND
+const POOL_IDLE: u64 = 3 * SECOND
+const DOWN_TIME: u64 = 10 * SECOND
+
+@derive(Copy, Eq)
+priv enum Mate {
+    Nobody
+    Raw(u64)
+    Web(u64)
+    Stream(u64)
+    Caller(Caller)
+}
+
+priv struct Stream {
+    live: bool = false
+    id: u32 = 0
+    link: u64 = 0
+    tunnel: u64 = 0
+    mate: Mate = .Nobody
+    flow: surang.flow.Flow
+    pending: std.bytes.Bytes
+    heard_end: bool = false
+    told_end: bool = false
+    upgraded: bool = false
+    blocked: bool = false
+    paced: bool = false
+    at: u64 = 0
+}
+
+priv fn add_stream(mut r: Relay, k: u64, t: u64, id: u32, mate: Mate) -> u64 {
+    let fresh = Stream { live: true, id, link: k, tunnel: t, mate, flow: surang.flow.Flow.new(id), pending: std.bytes.Bytes.new(), at: r.now }
+    let s = r.free_streams.try_pop() ?? r.streams.len()
+    if s == r.streams.len() { r.streams.push(move fresh) } else { r.streams[s] = move fresh }
+    r.links[k].streams.insert(id, s)
+    if id % 2 == 0 { r.tunnels[t].streams += 1 }
+    s
+}
+
+priv fn open_stream(mut l: surang.net.Loop, mut r: Relay, t: u64, mate: Mate, who: str) -> Option<u64> {
+    let k = r.tunnels[t].link
+    let id = r.links[k].next_id
+    if id > std.u32.MAX.to_u64() { return .None }
+    r.links[k].next_id = id + 2
+    let s = add_stream(mut r, k, t, id.to_u32(), mate)
+    let out = r.links[k].slot
+    surang.wire.push_open(mut l.slots[out].tx, id.to_u32(), surang.wire.Opening { tunnel: r.tunnels[t].id, peer: who.clone() })
+    mark(mut r, out)
+    .Some(s)
+}
+
+priv fn full(r: Relay, t: u64) -> bool { r.tunnels[t].streams >= r.options.max_streams }
+
+priv fn close_stream(mut r: Relay, s: u64) {
+    let k = r.streams[s].link
+    let t = r.streams[s].tunnel
+    let id = r.streams[s].id
+    r.streams[s].flow.release(mut r.pool)
+    let _ = r.links[k].streams.remove(id)
+    if id % 2 == 0 { r.tunnels[t].streams -= 1 }
+    match r.streams[s].mate {
+        .Nobody => r.tunnels[t].idle.retain { x => x != s }
+        .Caller(from) => { let _ = r.places[r.tunnels[t].place].callers.remove(from) }
+        _ => {}
+    }
+    r.streams[s] = Stream { flow: surang.flow.Flow.new(0), pending: std.bytes.Bytes.new() }
+    r.free_streams.push(s)
+}
+
+priv fn reset(mut l: surang.net.Loop, mut r: Relay, s: u64, cause: surang.wire.Cause) {
+    let out = r.links[r.streams[s].link].slot
+    surang.wire.push_reset(mut l.slots[out].tx, r.streams[s].id, cause)
+    mark(mut r, out)
+    close_stream(mut r, s)
+}
+
+priv fn tell_end(mut l: surang.net.Loop, mut r: Relay, s: u64) {
+    if r.streams[s].told_end { return }
+    r.streams[s].told_end = true
+    let out = r.links[r.streams[s].link].slot
+    surang.wire.push_end(mut l.slots[out].tx, r.streams[s].id)
+    mark(mut r, out)
+}
+
+priv fn lose(mut l: surang.net.Loop, mut r: Relay, s: u64, cause: surang.wire.Cause) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let mate = r.streams[s].mate
+    let refused = cause is .Refused | .Unreachable
+    if refused && r.streams[s].id % 2 == 0 { r.tunnels[r.streams[s].tunnel].down_until = r.now + DOWN_TIME }
+    close_stream(mut r, s)
+    match mate {
+        .Raw(v) => hang_up(mut l, mut r, v)
+        .Web(w) => lose_answer(mut l, mut r, w, refused)
+        .Stream(o) => reset(mut l, mut r, o, cause)
+        .Nobody | .Caller(_) => {}
+    }
+}
+
+priv fn park(mut r: Relay, s: u64) {
+    if r.streams[s].paced { return }
+    r.streams[s].paced = true
+    let t = r.streams[s].tunnel
+    r.tunnels[t].paced.push(s)
+    if !r.tunnels[t].slow {
+        r.tunnels[t].slow = true
+        r.slowed.push(t)
+    }
+}
+
+priv fn count(mut r: Relay, s: u64, inward: bool, bytes: u64) {
+    let t = r.streams[s].tunnel
+    r.tunnels[t].pace.spend(bytes)
+    let p = r.tunnels[t].place
+    if inward { r.places[p].bytes_in += bytes } else { r.places[p].bytes_out += bytes }
+    r.streams[s].at = r.now
+}
+
+priv fn send_up(mut l: surang.net.Loop, mut r: Relay, s: u64, data: [u8]) -> u64 {
+    if data.len() == 0 { return 0 }
+    let k = r.streams[s].link
+    let out = r.links[k].slot
+    let most = std.num.min(data.len(), r.tunnels[r.streams[s].tunnel].pace.allow(r.now))
+    let queued = l.backlog(out)
+    let sent = r.streams[s].flow.send(data[0..most], queued, mut l.slots[out].tx)
+    if sent > 0 {
+        count(mut r, s, r.streams[s].id % 2 == 0, sent)
+        mark(mut r, out)
+    }
+    if sent == data.len() { return sent }
+    if sent == most {
+        park(mut r, s)
+    } else if l.backlog(out) >= surang.flow.LINK_LIMIT && !r.streams[s].blocked {
+        r.streams[s].blocked = true
+        r.links[k].blocked.push(s)
+    }
+    sent
+}
+
+priv fn drained(mut l: surang.net.Loop, mut r: Relay, s: u64, bytes: u64) {
+    if bytes == 0 { return }
+    let out = r.links[r.streams[s].link].slot
+    let before = l.slots[out].tx.len()
+    r.streams[s].flow.drained(bytes, r.now, mut r.pool, mut l.slots[out].tx)
+    if l.slots[out].tx.len() != before { mark(mut r, out) }
+}
+
+priv fn on_data(mut l: surang.net.Loop, mut r: Relay, s: u64, data: [u8]) fails { surang.wire.BadFrame } {
+    let mate = r.streams[s].mate
+    if mate is .Caller(_) { fail surang.wire.BadFrame {} }
+    r.streams[s].flow.received(data.len())?
+    if mate is .Nobody {
+        reset(mut l, mut r, s, .Bad)
+        return
+    }
+    let taken = if r.streams[s].pending.is_empty() { pour(mut l, mut r, s, data) } else { 0 }
+    if taken < data.len() && r.streams[s].live { r.streams[s].pending.push_bytes(data[taken..]) }
+}
+
+priv fn pour(mut l: surang.net.Loop, mut r: Relay, s: u64, data: [u8]) -> u64 {
+    let mate = r.streams[s].mate
+    if mate is .Stream(o) {
+        let sent = send_up(mut l, mut r, o, data)
+        drained(mut l, mut r, s, sent)
+        return sent
+    }
+    let most = std.num.min(data.len(), r.tunnels[r.streams[s].tunnel].pace.allow(r.now))
+    if most < data.len() { park(mut r, s) }
+    if most == 0 { return 0 }
+    count(mut r, s, false, most)
+    match mate {
+        .Raw(v) => {
+            l.slots[v].tx.push_bytes(data[0..most])
+            mark(mut r, v)
+        }
+        .Web(w) => take_answer(mut l, mut r, w, s, data[0..most])
+        _ => {}
+    }
+    most
+}
+
+priv fn pour_pending(mut l: surang.net.Loop, mut r: Relay, s: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if r.streams[s].pending.is_empty() { return }
+    let data = std.mem.replace(mut r.streams[s].pending, std.bytes.Bytes.new())
+    let taken = pour(mut l, mut r, s, data)
+    if !r.streams[s].live { return }
+    data.consume(taken)
+    r.streams[s].pending = move data
+    if r.streams[s].pending.is_empty() && r.streams[s].heard_end { pass_end(mut l, mut r, s) }
+}
+
+priv fn on_end(mut l: surang.net.Loop, mut r: Relay, s: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { surang.wire.BadFrame } {
+    if r.streams[s].heard_end || r.streams[s].mate is .Caller(_) { fail surang.wire.BadFrame {} }
+    r.streams[s].heard_end = true
+    r.streams[s].flow.peer_ended()
+    if r.streams[s].pending.is_empty() { pass_end(mut l, mut r, s) }
+}
+
+priv fn pass_end(mut l: surang.net.Loop, mut r: Relay, s: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    match r.streams[s].mate {
+        .Raw(v) => {
+            l.slots[v].finishing = true
+            mark(mut r, v)
+        }
+        .Web(w) => end_answer(mut l, mut r, w, s)
+        .Stream(o) => {
+            tell_end(mut l, mut r, o)
+            if r.streams[o].heard_end && r.streams[o].pending.is_empty() {
+                close_stream(mut r, s)
+                close_stream(mut r, o)
+            }
+        }
+        .Nobody => {
+            tell_end(mut l, mut r, s)
+            close_stream(mut r, s)
+        }
+        .Caller(_) => {}
+    }
+}
+
+priv fn pump(mut l: surang.net.Loop, mut r: Relay, s: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !r.streams[s].live { return }
+    match r.streams[s].mate {
+        .Raw(v) => push_raw(mut l, mut r, s, v)
+        .Web(w) => push_request(mut l, mut r, w)
+        .Stream(o) => pour_pending(mut l, mut r, o)
+        .Nobody | .Caller(_) => {}
+    }
+    if r.streams[s].live { pour_pending(mut l, mut r, s) }
+}
+
+priv fn greet_raw(mut l: surang.net.Loop, mut r: Relay, p: u64, v: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    let ip = l.peer(v)
+    let t = pick(mut r, p) ?? {
+        l.close(v)
+        return
+    }
+    let s: Option<u64> = if !welcome(r, t, ip) || full(r, t) { .None } else { open_stream(mut l, mut r, t, .Raw(v), ip_text(ip)) }
+    if s is .Some(s) {
+        r.places[p].total += 1
+        cast(mut r, v, .Raw(s))
+    } else {
+        l.close(v)
+    }
+}
+
+priv fn push_raw(mut l: surang.net.Loop, mut r: Relay, s: u64, v: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    l.fill(v, VISITOR_READ)
+    if l.slots[v].broken {
+        reset(mut l, mut r, s, .Cancelled)
+        hang_up(mut l, mut r, v)
+        return
+    }
+    if r.streams[s].told_end {
+        l.slots[v].rx.clear()
+        return
+    }
+    let rx = std.mem.replace(mut l.slots[v].rx, std.bytes.Bytes.new())
+    let sent = send_up(mut l, mut r, s, rx)
+    let whole = sent == rx.len()
+    rx.consume(sent)
+    l.slots[v].rx = move rx
+    if !whole { return }
+    if l.slots[v].ended {
+        tell_end(mut l, mut r, s)
+        mark(mut r, v)
+    } else if l.has_more(v) {
+        r.later.push(v)
+    }
+}
+
+priv fn flush_raw(mut l: surang.net.Loop, mut r: Relay, s: u64, v: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    drained(mut l, mut r, s, l.flush(v))
+    if l.slots[v].broken {
+        reset(mut l, mut r, s, .Cancelled)
+        hang_up(mut l, mut r, v)
+    } else if l.slots[v].shut && (r.streams[s].told_end || r.streams[s].upgraded) {
+        tell_end(mut l, mut r, s)
+        close_stream(mut r, s)
+        hang_up(mut l, mut r, v)
+    }
+}
+
+priv fn hear_packets(mut l: surang.net.Loop, mut r: Relay, p: u64, door: u64) needs { std.sys.Net } {
+    let packet = std.mem.replace(mut r.scratch, std.bytes.Bytes.new())
+    for _ in 0..PACKETS {
+        packet.clear()
+        let .Some(addr) = l.receive(door, mut packet) else { break }
+        packet_up(mut l, mut r, p, Caller { addr }, packet)
+    }
+    r.scratch = move packet
+    if l.has_more(door) { r.later.push(door) }
+}
+
+priv fn packet_up(mut l: surang.net.Loop, mut r: Relay, p: u64, from: Caller, body: [u8]) {
+    let known = r.places[p].callers.get_cloned(from)
+    let t = if known is .Some(s) { r.streams[s].tunnel } else { pick(mut r, p) ?? return }
+    let out = r.links[r.tunnels[t].link].slot
+    if l.backlog(out) >= PACKET_LIMIT || r.tunnels[t].pace.allow(r.now) == 0 { return }
+    let s = known ?? {
+        let ip = std.sys.SocketAddr.ip(from.addr)
+        if r.tunnels[t].streams >= MAX_CALLERS || !welcome(r, t, .Some(ip)) { return }
+        let s = open_stream(mut l, mut r, t, .Caller(from), ip.text()) ?? return
+        r.places[p].callers.insert(from, s)
+        r.places[p].total += 1
+        s
+    }
+    let _ = surang.wire.push_packet(mut l.slots[out].tx, r.streams[s].id, body)
+    count(mut r, s, true, body.len())
+    mark(mut r, out)
+}
+
+priv fn on_packet(l: surang.net.Loop, mut r: Relay, s: u64, body: [u8]) needs { std.sys.Net, std.os.Libc } fails { surang.wire.BadFrame } {
+    let .Caller(to) = r.streams[s].mate else { fail surang.wire.BadFrame {} }
+    let t = r.streams[s].tunnel
+    let door = r.places[r.tunnels[t].place].door ?? return
+    if r.tunnels[t].pace.allow(r.now) == 0 { return }
+    if l.send(door, .Some(to.addr), body) { count(mut r, s, false, body.len()) }
+}
+
+priv fn sweep_stream(mut l: surang.net.Loop, mut r: Relay, s: u64) {
+    let quiet = r.now - r.streams[s].at
+    match r.streams[s].mate {
+        .Caller(_) => if quiet >= UDP_IDLE { reset(mut l, mut r, s, .Cancelled) }
+        .Nobody => if quiet >= POOL_IDLE { reset(mut l, mut r, s, .Cancelled) }
+        .Raw(v) => if quiet >= SWEEP { l.rest(v) }
+        .Web(_) | .Stream(_) => {}
+    }
+}

@@ -1,0 +1,250 @@
+namespace surang.relay
+
+const MAX_TUNNELS: u64 = 256
+const MAX_PLACES: u64 = 8192
+const RANDOM_NAME: u64 = 10
+const LETTERS: str = "abcdefghijklmnopqrstuvwxyz"
+
+priv struct Tunnel {
+    live: bool = false
+    id: u32 = 0
+    link: u64 = 0
+    place: u64 = 0
+    spec: surang.wire.Spec
+    allow: Vec<surang.cidr.Block> = []
+    pace: surang.pace.Pace
+    slow: bool = false
+    paced: Vec<u64> = []
+    idle: Vec<u64> = []
+    streams: u64 = 0
+    down_until: u64 = 0
+}
+
+priv struct Denial { reason: str, message: str }
+
+priv fn blank_tunnel() -> Tunnel {
+    Tunnel { spec: surang.wire.Spec { kind: .Http }, pace: surang.pace.Pace.new(0, 0) }
+}
+
+priv fn blank_place(r: Relay) -> Place { Place { callers: std.SecureMap.with_key(r.key) } }
+
+priv fn welcome(r: Relay, t: u64, ip: Option<std.sys.IpAddr>) -> bool {
+    if r.tunnels[t].allow.len() == 0 { return true }
+    if ip is .Some(known) { surang.cidr.allows(r.tunnels[t].allow, known) } else { false }
+}
+
+priv fn pick(mut r: Relay, p: u64) -> Option<u64> {
+    let count = r.places[p].members.len()
+    if count == 0 { return .None }
+    let first = r.places[p].turn
+    r.places[p].turn = (first + 1) % count
+    for n in 0..count {
+        let t = r.places[p].members[(first + n) % count]
+        if r.tunnels[t].down_until <= r.now {
+            r.places[p].turn = (first + n + 1) % count
+            return .Some(t)
+        }
+    }
+    .Some(r.places[p].members[first % count])
+}
+
+priv fn key_of(kind: surang.wire.Kind, name: str, port: u16) -> str {
+    match kind {
+        .Http => name.clone()
+        .Private => "private $name"
+        .Tcp => "tcp $port"
+        .Udp => "udp $port"
+    }
+}
+
+priv fn claim(mut l: surang.net.Loop, mut r: Relay, k: u64, id: u32, spec: surang.wire.Spec) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    if r.links[k].tunnels.contains(id) { fail surang.wire.BadFrame {} }
+    let allow = surang.cidr.parse_all(spec.allow) catch { surang.cidr.BadCidr { .. } => fail surang.wire.BadFrame {} }
+    let out = r.links[k].slot
+    let p = settle_place(mut l, mut r, k, id, spec) catch {
+        Denial { reason, message } => {
+            surang.wire.push_denied(mut l.slots[out].tx, id, surang.wire.Refusal { reason, message })
+            return
+        }
+    }
+    let fresh = Tunnel { live: true, id, link: k, place: p, spec: spec.clone(), allow: move allow, pace: surang.pace.Pace.new(spec.limit, r.now) }
+    let t = r.free_tunnels.try_pop() ?? r.tunnels.len()
+    if t == r.tunnels.len() { r.tunnels.push(move fresh) } else { r.tunnels[t] = move fresh }
+    r.links[k].tunnels.insert(id, t)
+    let session = r.links[k].session.clone()
+    r.places[p].holds.retain { h => h.session != session }
+    r.places[p].members.push(t)
+    r.places[p].shared = spec.shared
+    surang.wire.push_granted(mut l.slots[out].tx, id, surang.wire.Grant { address: r.places[p].address.clone() })
+    r.notes.push("tunnel granted: ${r.places[p].address}")
+}
+
+priv fn settle_place(mut l: surang.net.Loop, mut r: Relay, k: u64, id: u32, spec: surang.wire.Spec) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { Denial } {
+    if r.links[k].tunnels.len() >= MAX_TUNNELS || r.places.len() - r.free_places.len() >= MAX_PLACES {
+        fail Denial { reason: "full", message: "there are too many tunnels" }
+    }
+    if spec.kind is .Http && r.options.http is .None && r.options.https is .None {
+        fail Denial { reason: "off", message: "this relay serves no http tunnels" }
+    }
+    let ports = spec.kind is .Tcp | .Udp
+    let open_choice = if ports { spec.port == 0 } else { spec.name.is_empty() }
+    if open_choice {
+        if held(r, k, id, spec.kind) is .Some(p) {
+            open_door(mut l, mut r, p) catch { e => fail Denial { reason: "port", message: "port ${r.places[p].port}: ${io_text(e)}" } }
+            return p
+        }
+        return if ports { any_port(mut l, mut r, k, id, spec.kind)? } else { any_name(mut r, k, id)? }
+    }
+    if ports && (spec.port < r.options.first_port || spec.port > r.options.last_port) {
+        fail Denial { reason: "port", message: "port ${spec.port} is outside ${r.options.first_port}-${r.options.last_port}" }
+    }
+    let what = if ports { "port ${spec.port}" } else { "the name ${spec.name}" }
+    let known = r.names.get_cloned_str(key_of(spec.kind, spec.name, spec.port))
+    if known is .Some(p) && !may_join(r, p, k, spec.shared) {
+        fail Denial { reason: "taken", message: "$what is taken" }
+    }
+    let p = known ?? add_place(mut r, spec.kind, spec.name, spec.port)
+    open_door(mut l, mut r, p) catch {
+        e => {
+            if known is .None { remove_place(mut r, p) }
+            fail Denial { reason: "port", message: "$what: ${io_text(e)}" }
+        }
+    }
+    p
+}
+
+priv fn may_join(r: Relay, p: u64, k: u64, shared: bool) -> bool {
+    if shared && r.places[p].shared { return true }
+    if r.places[p].members.len() > 0 { return false }
+    for h in r.places[p].holds { if h.session != r.links[k].session { return false } }
+    true
+}
+
+priv fn held(r: Relay, k: u64, id: u32, kind: surang.wire.Kind) -> Option<u64> {
+    for p in 0..r.places.len() {
+        if !r.places[p].live || r.places[p].kind != kind { continue }
+        for h in r.places[p].holds {
+            if h.tunnel == id && h.session == r.links[k].session { return .Some(p) }
+        }
+    }
+    .None
+}
+
+priv fn draw(r: Relay, k: u64, id: u32) -> [u8; 32] {
+    let m = std.crypto.HmacSha256.new(r.options.token)
+    m.update(b"surang/1 address\0")
+    m.update(r.links[k].session)
+    m.update(std.text.show(id))
+    m.finish()
+}
+
+priv fn any_name(mut r: Relay, k: u64, id: u32) -> u64 fails { Denial } {
+    let name = ""
+    let bytes = draw(r, k, id)
+    for n in 0..RANDOM_NAME { name.push(LETTERS[(bytes[n] % 26).to_u64()..(bytes[n] % 26).to_u64() + 1]) }
+    if r.names.contains_str(name) { fail Denial { reason: "taken", message: "the name $name is taken" } }
+    add_place(mut r, .Http, name, 0)
+}
+
+priv fn any_port(mut l: surang.net.Loop, mut r: Relay, k: u64, id: u32, kind: surang.wire.Kind) -> u64 needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { Denial } {
+    let first = r.options.first_port.to_u64()
+    let count = r.options.last_port.to_u64() + 1 - first
+    let start = std.bytes.load_u32_be(draw(r, k, id), 0).to_u64()
+    for n in 0..count {
+        let port = (first + (start + n) % count).to_u16()
+        if r.names.contains_str(key_of(kind, "", port)) { continue }
+        let p = add_place(mut r, kind, "", port)
+        if (try open_door(mut l, mut r, p)).is_ok() { return p }
+        remove_place(mut r, p)
+    }
+    fail Denial { reason: "full", message: "no port is free" }
+}
+
+priv fn add_place(mut r: Relay, kind: surang.wire.Kind, name: str, port: u16) -> u64 {
+    let key = key_of(kind, name, port)
+    let domain = r.options.domain.clone()
+    let scheme = if r.options.https is .Some(_) || r.options.behind_proxy { "https" } else { "http" }
+    let address = match kind {
+        .Http => "$scheme://$name.$domain"
+        .Private => name.clone()
+        .Tcp | .Udp => "$domain:$port"
+    }
+    let fresh = Place { live: true, kind, key: key.clone(), name: name.clone(), port, address, since: r.now, ..blank_place(r) }
+    let p = r.free_places.try_pop() ?? r.places.len()
+    if p == r.places.len() { r.places.push(move fresh) } else { r.places[p] = move fresh }
+    r.names.insert(key, p)
+    p
+}
+
+priv fn remove_place(mut r: Relay, p: u64) {
+    let _ = r.names.remove(r.places[p].key)
+    r.places[p] = blank_place(r)
+    r.free_places.push(p)
+}
+
+priv fn open_door(mut l: surang.net.Loop, mut r: Relay, p: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    let kind = r.places[p].kind
+    if r.places[p].door is .Some(_) || !(kind is .Tcp | .Udp) { return }
+    let addr = r.options.link.with_port(r.places[p].port)
+    let door = if kind is .Tcp { l.listen(addr)? } else { l.bind_packets(addr)? }
+    cast(mut r, door, if kind is .Tcp { .TcpDoor(p) } else { .UdpDoor(p) })
+    r.places[p].door = .Some(door)
+}
+
+priv fn drop_tunnel(mut l: surang.net.Loop, mut r: Relay, t: u64, hold: bool) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let p = r.tunnels[t].place
+    let k = r.tunnels[t].link
+    let id = r.tunnels[t].id
+    r.places[p].members.retain { x => x != t }
+    if hold { r.places[p].holds.push(Hold { session: r.links[k].session.clone(), tunnel: id, until: r.now + RESERVED }) }
+    let _ = r.links[k].tunnels.remove(id)
+    for s in r.links[k].streams.values() {
+        if !r.streams[s].live || r.streams[s].tunnel != t || r.streams[s].id % 2 != 0 { continue }
+        let out = r.links[k].slot
+        surang.wire.push_reset(mut l.slots[out].tx, r.streams[s].id, .Cancelled)
+        mark(mut r, out)
+        lose(mut l, mut r, s, .Cancelled)
+    }
+    r.tunnels[t] = blank_tunnel()
+    r.free_tunnels.push(t)
+    r.notes.push("tunnel released: ${r.places[p].address}")
+    if r.places[p].members.len() > 0 { return }
+    if r.places[p].door is .Some(door) {
+        hang_up(mut l, mut r, door)
+        r.places[p].door = .None
+    }
+    if r.places[p].holds.len() == 0 { remove_place(mut r, p) }
+}
+
+priv fn sweep_place(mut r: Relay, p: u64) {
+    let now = r.now
+    r.places[p].holds.retain { h => h.until > now }
+    if r.places[p].members.len() == 0 && r.places[p].holds.len() == 0 { remove_place(mut r, p) }
+}
+
+priv fn reach(mut l: surang.net.Loop, mut r: Relay, k: u64, id: u32, reaching: surang.wire.Reaching) fails { surang.wire.BadFrame } {
+    if id <= r.links[k].last_odd { fail surang.wire.BadFrame {} }
+    r.links[k].last_odd = id
+    let cause: surang.wire.Cause = .Unreachable
+    let ip = r.links[k].ip
+    if r.names.get_cloned_str(key_of(.Private, reaching.name, 0)) is .Some(p) {
+        if pick(mut r, p) is .Some(t) {
+            if !surang.auth.reach_ok(r.tunnels[t].spec.key, r.links[k].challenge, reaching.name, reaching.proof) || !welcome(r, t, ip) {
+                cause = .Denied
+            } else if full(r, t) {
+                cause = .Refused
+            } else {
+                let a = add_stream(mut r, k, t, id, .Nobody)
+                if open_stream(mut l, mut r, t, .Stream(a), ip_text(ip)) is .Some(b) {
+                    r.streams[a].mate = .Stream(b)
+                    r.places[p].total += 1
+                    return
+                }
+                close_stream(mut r, a)
+            }
+        }
+    }
+    let out = r.links[k].slot
+    surang.wire.push_reset(mut l.slots[out].tx, id, cause)
+    mark(mut r, out)
+}

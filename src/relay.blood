@@ -1,5 +1,17 @@
 namespace surang.relay
 
+const SECOND: u64 = 1_000_000_000
+const SWEEP: u64 = 500_000_000
+const CERT_CHECK: u64 = 60 * SECOND
+const RESERVED: u64 = 120 * SECOND
+const VISITOR_READ: u64 = 131072
+const ACCEPTS: u64 = 64
+const PACKETS: u64 = 256
+const PACKET_LIMIT: u64 = 1_048_576
+const MAX_CALLERS: u64 = 1024
+const MAX_WEBS: u64 = 20000
+const MAX_CERT: u64 = 1_048_576
+
 pub struct Options {
     pub domain: str
     pub token: str
@@ -15,7 +27,323 @@ pub struct Options {
     pub max_streams: u64
 }
 
-pub fn run(_options: Options) -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("relay not built")
-    1
+@derive(Copy, Eq)
+priv enum Role {
+    Nobody
+    LinkDoor
+    WebDoor { secure: bool, status: bool }
+    TcpDoor(u64)
+    UdpDoor(u64)
+    Link(u64)
+    Raw(u64)
+    Web(u64)
+}
+
+@derive(Copy, Eq)
+priv struct Caller { addr: std.sys.SocketAddr }
+
+impl std.SipHash for Caller {
+    fn sip_hash(x: Caller, key: std.crypto.SipKey) -> u64 {
+        match x.addr {
+            .V4 { ip, port } => key.hash13_le((ip.bits().to_u64() << 16) | port.to_u64(), 8)
+            .V6 { ip, port, .. } => {
+                let raw: [u8; 18] = [0; 18]
+                let octets = ip.octets()
+                for i in 0..16u64 { raw[i] = octets[i] }
+                raw[16] = (port >> 8).to_u8()
+                raw[17] = port.to_u8()
+                key.hash13(raw)
+            }
+        }
+    }
+}
+
+priv struct Hold {
+    session: str
+    tunnel: u32
+    until: u64
+}
+
+priv struct Place {
+    live: bool = false
+    kind: surang.wire.Kind = .Http
+    key: str = ""
+    name: str = ""
+    port: u16 = 0
+    address: str = ""
+    shared: bool = false
+    members: Vec<u64> = []
+    turn: u64 = 0
+    door: Option<u64> = .None
+    holds: Vec<Hold> = []
+    callers: std.SecureMap<Caller, u64>
+    since: u64 = 0
+    total: u64 = 0
+    bytes_in: u64 = 0
+    bytes_out: u64 = 0
+}
+
+pub struct Relay {
+    priv options: Options
+    priv now: u64
+    priv born: u64
+    priv key: std.crypto.SipKey
+    priv roles: Vec<Role> = []
+    priv marked: Vec<bool> = []
+    priv visitors_due: Vec<u64> = []
+    priv links_due: Vec<u64> = []
+    priv later: Vec<u64> = []
+    priv eased: Vec<u64> = []
+    priv slowed: Vec<u64> = []
+    priv links: Vec<Link> = []
+    priv free_links: Vec<u64> = []
+    priv joining: u64 = 0
+    priv tunnels: Vec<Tunnel> = []
+    priv free_tunnels: Vec<u64> = []
+    priv places: Vec<Place> = []
+    priv free_places: Vec<u64> = []
+    priv names: std.SecureMap<str, u64>
+    priv streams: Vec<Stream> = []
+    priv free_streams: Vec<u64> = []
+    priv webs: Vec<Web> = []
+    priv free_webs: Vec<u64> = []
+    priv pool: surang.flow.Pool
+    priv fields: surang.http.Fields
+    priv scratch: std.bytes.Bytes
+    priv notes: Vec<str> = []
+    priv sweep_at: u64
+    priv cert_at: u64
+    priv cert: std.bytes.Bytes
+    priv cert_key: std.bytes.Bytes
+}
+
+priv struct Stop { why: str }
+
+/// Serves until a signal or a fatal error, and answers the exit code.
+pub fn run(options: Options) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, tls.Tls } {
+    let l = surang.net.Loop.open() catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot start: ${io_text(e)}")
+            return 1
+        }
+    }
+    let result = try watch(mut l, options)
+    l.shutdown()
+    match result {
+        .Ok(_) => 0
+        .Err(Stop { why }) => {
+            std.sys.Stdio.eprintln(why)
+            1
+        }
+    }
+}
+
+priv fn watch(mut l: surang.net.Loop, options: Options) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, tls.Tls } fails { Stop } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Stop { why: "cannot watch for signals: ${io_text(e)}" } }
+    let result = try serve(mut l, options, signals)
+    std.sys.Signals.close(move signals) ?? ()
+    result?
+}
+
+priv fn serve(mut l: surang.net.Loop, options: Options, signals: std.sys.SignalWatcher) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc, tls.Tls } fails { Stop } {
+    let r = Relay.start(mut l, options)?
+    std.sys.Stdio.eprintln("relay ready")
+    while (std.sys.Signals.try_recv(signals) ?? .None) is .None {
+        r.turn(mut l, SWEEP) catch { e => fail Stop { why: "cannot wait for connections: ${io_text(e)}" } }
+    }
+}
+
+priv fn io_text(e: std.sys.IoError) -> str {
+    match e.kind {
+        .Other(code) if code == std.os.EADDRINUSE => "the address is already in use"
+        .Other(code) if code == std.os.EADDRNOTAVAIL => "this machine does not have that address"
+        .Denied | .NotPermitted => "not permitted"
+        .NotFound => "no such file"
+        _ => std.text.show(e.kind)
+    }
+}
+
+/// Loads the certificate and binds every address.
+pub fn Relay.start(mut l: surang.net.Loop, options: Options) -> Relay needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, tls.Tls } fails { Stop } {
+    let key = std.crypto.SipKey.random() catch { _ => fail Stop { why: "the system gives no random numbers" } }
+    let now = std.sys.Clock.now()
+    let cert = std.sys.Fs.read_regular_bounded(options.cert, MAX_CERT) catch { e => fail Stop { why: "cannot read ${options.cert}: ${io_text(e)}" } }
+    let cert_key = std.sys.Fs.read_regular_bounded(options.key, MAX_CERT) catch { e => fail Stop { why: "cannot read ${options.key}: ${io_text(e)}" } }
+    l.identify(cert, cert_key, options.domain) catch { surang.net.BadIdentity { why } => fail Stop { why: "cannot use ${options.cert}: $why" } }
+    let r = Relay {
+        options: options.clone(),
+        now,
+        born: now,
+        key,
+        names: std.SecureMap.with_key(key),
+        pool: surang.flow.Pool.new(surang.flow.POOL),
+        fields: surang.http.Fields.new(),
+        scratch: std.bytes.Bytes.new(),
+        sweep_at: now + SWEEP,
+        cert_at: now + CERT_CHECK,
+        cert: move cert,
+        cert_key: move cert_key,
+    }
+    bind(mut l, mut r, options.link, .LinkDoor)?
+    if options.http is .Some(addr) { bind(mut l, mut r, addr, .WebDoor { secure: false, status: false })? }
+    if options.https is .Some(addr) { bind(mut l, mut r, addr, .WebDoor { secure: true, status: false })? }
+    if options.status is .Some(addr) { bind(mut l, mut r, addr, .WebDoor { secure: false, status: true })? }
+    r
+}
+
+priv fn bind(mut l: surang.net.Loop, mut r: Relay, addr: std.sys.SocketAddr, role: Role) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { Stop } {
+    let door = l.listen(addr) catch { e => fail Stop { why: "cannot listen on ${addr.text()}: ${io_text(e)}" } }
+    cast(mut r, door, role)
+}
+
+priv fn cast(mut r: Relay, slot: u64, role: Role) {
+    while r.roles.len() <= slot {
+        r.roles.push(.Nobody)
+        r.marked.push(false)
+    }
+    r.roles[slot] = role
+}
+
+priv fn mark(mut r: Relay, slot: u64) {
+    if r.marked[slot] { return }
+    r.marked[slot] = true
+    if r.roles[slot] is .Link(_) { r.links_due.push(slot) } else { r.visitors_due.push(slot) }
+}
+
+priv fn hang_up(mut l: surang.net.Loop, mut r: Relay, slot: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    r.roles[slot] = .Nobody
+    l.close(slot)
+}
+
+/// Waits at most `max_ns`, then moves everything that can move.
+pub fn Relay.turn(mut r: Relay, mut l: surang.net.Loop, max_ns: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.os.Libc, tls.Tls } fails { std.sys.IoError } {
+    l.wait(pause(r, max_ns))?
+    r.now = std.sys.Clock.now()
+    let eased = std.mem.take(mut r.eased)
+    for k in eased { resume_link(mut l, mut r, k) }
+    let slowed = std.mem.take(mut r.slowed)
+    for t in slowed { resume_tunnel(mut l, mut r, t) }
+    while l.next() is .Some(i) { attend(mut l, mut r, i) }
+    settle(mut l, mut r)
+    if r.now >= r.sweep_at {
+        r.sweep_at = r.now + SWEEP
+        sweep(mut l, mut r)
+        settle(mut l, mut r)
+    }
+    for i in r.later { l.touch(i) }
+    r.later.clear()
+    for note in r.notes { std.sys.Stdio.eprintln(note) }
+    r.notes.clear()
+}
+
+priv fn pause(r: Relay, max_ns: u64) -> u64 {
+    if r.eased.len() > 0 { return 0 }
+    let most = std.num.min(max_ns, r.sweep_at - std.num.min(r.now, r.sweep_at))
+    for t in r.slowed { most = std.num.min(most, r.tunnels[t].pace.wait(r.now)) }
+    most
+}
+
+priv fn attend(mut l: surang.net.Loop, mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, tls.Tls } {
+    if i >= r.roles.len() { return }
+    match r.roles[i] {
+        .Nobody => {}
+        .Link(k) => link_event(mut l, mut r, k)
+        .Raw(s) => {
+            push_raw(mut l, mut r, s, i)
+            mark(mut r, i)
+        }
+        .Web(w) => web_event(mut l, mut r, w)
+        .UdpDoor(p) => hear_packets(mut l, mut r, p, i)
+        .LinkDoor => {
+            for _ in 0..ACCEPTS {
+                let .Some(v) = l.accept(i, true) else { break }
+                greet_link(mut l, mut r, v)
+            }
+            if l.has_more(i) { r.later.push(i) }
+        }
+        .WebDoor { secure, status } => {
+            for _ in 0..ACCEPTS {
+                let .Some(v) = l.accept(i, secure) else { break }
+                greet_web(mut l, mut r, v, secure, status)
+            }
+            if l.has_more(i) { r.later.push(i) }
+        }
+        .TcpDoor(p) => {
+            for _ in 0..ACCEPTS {
+                let .Some(v) = l.accept(i, false) else { break }
+                greet_raw(mut l, mut r, p, v)
+            }
+            if l.has_more(i) { r.later.push(i) }
+        }
+    }
+}
+
+priv fn settle(mut l: surang.net.Loop, mut r: Relay) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    while r.visitors_due.len() + r.links_due.len() > 0 {
+        let n: u64 = 0
+        while n < r.visitors_due.len() {
+            flush(mut l, mut r, r.visitors_due[n])
+            n += 1
+        }
+        r.visitors_due.clear()
+        n = 0
+        while n < r.links_due.len() {
+            flush(mut l, mut r, r.links_due[n])
+            n += 1
+        }
+        r.links_due.clear()
+    }
+}
+
+priv fn flush(mut l: surang.net.Loop, mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    r.marked[i] = false
+    match r.roles[i] {
+        .Raw(s) => flush_raw(mut l, mut r, s, i)
+        .Web(w) => flush_web(mut l, mut r, w)
+        .Link(k) => flush_link(mut l, mut r, k)
+        _ => {}
+    }
+}
+
+priv fn resume_tunnel(mut l: surang.net.Loop, mut r: Relay, t: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    r.tunnels[t].slow = false
+    let waiting = std.mem.take(mut r.tunnels[t].paced)
+    let n: u64 = 0
+    while n < waiting.len() && r.tunnels[t].pace.allow(r.now) > 0 {
+        let s = waiting[n]
+        n += 1
+        r.streams[s].paced = false
+        pump(mut l, mut r, s)
+    }
+    waiting.drop_front(n)
+    waiting.append_copy(r.tunnels[t].paced)
+    if waiting.len() > 0 && r.tunnels[t].live && !r.tunnels[t].slow {
+        r.tunnels[t].slow = true
+        r.slowed.push(t)
+    }
+    r.tunnels[t].paced = move waiting
+}
+
+priv fn sweep(mut l: surang.net.Loop, mut r: Relay) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.os.Libc, tls.Tls } {
+    for k in 0..r.links.len() { if r.links[k].live { sweep_link(mut l, mut r, k) } }
+    for w in 0..r.webs.len() { if r.webs[w].live { sweep_web(mut l, mut r, w) } }
+    for s in 0..r.streams.len() { if r.streams[s].live { sweep_stream(mut l, mut r, s) } }
+    for p in 0..r.places.len() { if r.places[p].live { sweep_place(mut r, p) } }
+    if r.now >= r.cert_at {
+        r.cert_at = r.now + CERT_CHECK
+        renew(mut l, mut r)
+    }
+}
+
+priv fn renew(mut l: surang.net.Loop, mut r: Relay) needs { std.sys.Fs, tls.Tls } {
+    let cert = std.sys.Fs.read_regular_bounded(r.options.cert, MAX_CERT) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    let key = std.sys.Fs.read_regular_bounded(r.options.key, MAX_CERT) catch { std.sys.IoError { .. } => std.bytes.Bytes.new() }
+    if cert.view_of() == r.cert.view_of() && key.view_of() == r.cert_key.view_of() { return }
+    let result = try l.identify(cert, key, r.options.domain)
+    match result {
+        .Ok(_) => r.notes.push("certificate renewed")
+        .Err(surang.net.BadIdentity { why }) => r.notes.push("the new certificate is not usable, the old one stays: $why")
+    }
+    r.cert = move cert
+    r.cert_key = move key
 }

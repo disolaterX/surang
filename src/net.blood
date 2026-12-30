@@ -285,12 +285,16 @@ pub fn Loop.port(l: Loop, i: u64) -> u16 needs { std.sys.Net } {
     port
 }
 
-/// The address at the other end, when it is IPv4.
+/// The address at the other end; an IPv4 visitor of an IPv6 door keeps its IPv4 address.
 pub fn Loop.peer(l: Loop, i: u64) -> Option<std.sys.IpAddr> needs { std.os.Libc } {
-    let fd = std.os.from_raw(l.slots[i].fd)
-    let ip: Option<std.sys.IpAddr> = try { .Some(.V4(std.sys.Ipv4Addr.from_bits(std.os.peer_addr(fd)?))) } catch { std.os.Errno { .. } => .None }
-    let _ = std.os.into_raw(move fd)
-    ip
+    let name = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let size = std.os.SockLen { len: 128 }
+    let ip = try {
+        std.os.Libc.getpeername(l.slots[i].fd, mut name, mut size)?
+        std.os.sockaddr_decode(name, size.len)?.ip()
+    } catch { std.os.Errno { .. } => return .None }
+    if ip is .V6(v6) && v6.hi == 0 && v6.lo >> 32 == 0xffff { return .Some(.V4(std.sys.Ipv4Addr.from_bits(v6.lo.to_u32()))) }
+    .Some(ip)
 }
 
 /// Queues slot `i` to come out of `next` again.

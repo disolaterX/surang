@@ -1,0 +1,137 @@
+namespace surang.relay
+
+@derive(std.Json)
+priv struct LinkReport {
+    address: str
+    uptime_seconds: u64
+    tunnels: u64
+}
+
+@derive(std.Json)
+priv struct TunnelReport {
+    kind: surang.wire.Kind
+    address: str
+    clients: u64
+    visitors: u64
+    visitors_total: u64
+    bytes_in: u64
+    bytes_out: u64
+    uptime_seconds: u64
+}
+
+@derive(std.Json)
+priv struct Report {
+    domain: str
+    uptime_seconds: u64
+    links: Vec<LinkReport>
+    tunnels: Vec<TunnelReport>
+}
+
+priv fn report(r: Relay) -> Report {
+    let links: Vec<LinkReport> = []
+    for k in r.links {
+        if k.stage != .Up { continue }
+        links.push(LinkReport { address: ip_text(k.ip), uptime_seconds: (r.now - k.since) / SECOND, tunnels: k.tunnels.len() })
+    }
+    let tunnels: Vec<TunnelReport> = []
+    for p in r.places {
+        if p.members.len() == 0 { continue }
+        let visitors: u64 = 0
+        for t in p.members { visitors += r.tunnels[t].streams - r.tunnels[t].idle.len() }
+        tunnels.push(TunnelReport {
+            kind: p.kind,
+            address: p.address.clone(),
+            clients: p.members.len(),
+            visitors,
+            visitors_total: p.total,
+            bytes_in: p.bytes_in,
+            bytes_out: p.bytes_out,
+            uptime_seconds: (r.now - p.since) / SECOND,
+        })
+    }
+    Report { domain: r.options.domain.clone(), uptime_seconds: (r.now - r.born) / SECOND, links: move links, tunnels: move tunnels }
+}
+
+priv fn write_report(mut out: std.bytes.Bytes, r: Relay, w: u64, path: str) {
+    let is_head = if r.webs[w].request is .Some(request) { request.is_head } else { false }
+    let now = report(r)
+    match path {
+        "/" => surang.http.write_reply(mut out, surang.http.Reply { status: 200, is_head }, html(now))
+        "/status.json" => surang.http.write_reply(mut out, surang.http.Reply { status: 200, content_type: "application/json", is_head }, std.json.encode(now))
+        "/metrics" => surang.http.write_reply(mut out, surang.http.Reply { status: 200, content_type: "text/plain; version=0.0.4", is_head }, metrics(now))
+        _ => surang.http.write_page(mut out, surang.http.Reply { status: 404, is_head }, "Try /, /status.json or /metrics.")
+    }
+}
+
+priv fn kind_text(kind: surang.wire.Kind) -> str {
+    match kind {
+        .Http => "http"
+        .Tcp => "tcp"
+        .Udp => "udp"
+        .Private => "private"
+    }
+}
+
+priv fn span_text(seconds: u64) -> str {
+    if seconds >= 86400 { return "${seconds / 86400} d ${seconds % 86400 / 3600} h" }
+    if seconds >= 3600 { return "${seconds / 3600} h ${seconds % 3600 / 60} min" }
+    if seconds >= 60 { return "${seconds / 60} min" }
+    "$seconds s"
+}
+
+priv fn size_text(bytes: u64) -> str {
+    if bytes >= 1_000_000_000 { return "${bytes / 1_000_000_000}.${bytes % 1_000_000_000 / 100_000_000} GB" }
+    if bytes >= 1_000_000 { return "${bytes / 1_000_000}.${bytes % 1_000_000 / 100_000} MB" }
+    if bytes >= 1000 { return "${bytes / 1000} KB" }
+    "$bytes B"
+}
+
+priv fn html(now: Report) -> str {
+    let out = """
+        <!doctype html>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width">
+        <meta http-equiv="refresh" content="5">
+        <title>surang</title>
+        <style>
+        body { font: 15px system-ui; max-width: 62em; margin: 3em auto; padding: 0 1em; color-scheme: light dark }
+        table { border-collapse: collapse; width: 100%; margin-bottom: 2em }
+        th, td { text-align: left; padding: .4em .8em .4em 0; border-bottom: 1px solid #8884 }
+        </style>
+
+        """
+    out.push("<h1>${now.domain}</h1>\n<p>Up for ${span_text(now.uptime_seconds)}.</p>\n")
+    out.push("<h2>Tunnels</h2>\n<table>\n<tr><th>Address<th>Kind<th>Clients<th>Visitors now<th>Visitors total<th>In<th>Out<th>Up for\n")
+    for t in now.tunnels {
+        out.push("<tr><td>${t.address}<td>${kind_text(t.kind)}<td>${t.clients}<td>${t.visitors}<td>${t.visitors_total}")
+        out.push("<td>${size_text(t.bytes_in)}<td>${size_text(t.bytes_out)}<td>${span_text(t.uptime_seconds)}\n")
+    }
+    out.push("</table>\n<h2>Clients</h2>\n<table>\n<tr><th>Address<th>Tunnels<th>Up for\n")
+    for k in now.links { out.push("<tr><td>${k.address}<td>${k.tunnels}<td>${span_text(k.uptime_seconds)}\n") }
+    out.push("</table>\n")
+    out
+}
+
+priv fn metric(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+priv fn metrics(now: Report) -> str {
+    let out = ""
+    metric(mut out, "surang_uptime_seconds", "gauge", "Time since the relay started.")
+    out.push("surang_uptime_seconds ${now.uptime_seconds}\n")
+    metric(mut out, "surang_links", "gauge", "Clients connected now.")
+    out.push("surang_links ${now.links.len()}\n")
+    metric(mut out, "surang_tunnels", "gauge", "Tunnels open now.")
+    out.push("surang_tunnels ${now.tunnels.len()}\n")
+    per_tunnel(mut out, now, "surang_tunnel_visitors", "gauge", "Visitors being served now.") { t => t.visitors }
+    per_tunnel(mut out, now, "surang_tunnel_visitors_total", "counter", "Visitors or HTTP requests so far.") { t => t.visitors_total }
+    per_tunnel(mut out, now, "surang_tunnel_bytes_in_total", "counter", "Bytes from visitors to the service.") { t => t.bytes_in }
+    per_tunnel(mut out, now, "surang_tunnel_bytes_out_total", "counter", "Bytes from the service to visitors.") { t => t.bytes_out }
+    out
+}
+
+priv fn per_tunnel(mut out: str, now: Report, name: str, kind: str, help: str, value: TunnelReport -> u64) {
+    metric(mut out, name, kind, help)
+    for t in now.tunnels { out.push("$name{kind=\"${kind_text(t.kind)}\",address=\"${t.address}\"} ${value(t)}\n") }
+}

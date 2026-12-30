@@ -1,0 +1,295 @@
+namespace surang.relay
+
+const TOKEN: str = "lab-token-0123456789-0123456789"
+const SESSION: str = "00112233445566778899aabbccddeeff"
+const OTHER: str = "ffeeddccbbaa99887766554433221100"
+const TODAY: std.time.Timestamp = std.time.Timestamp { ns: 1_798_761_600_000_000_000 }
+const MS: u64 = 1_000_000
+const PATIENCE: u64 = 3000
+
+pub layer Lab = {
+    std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Stdio.Null, std.sys.Random.Live,
+    std.sys.Clock.Test, std.os.Libc, tls.awslc.Sys, tls.awslc.Live,
+}
+
+@derive(Show)
+struct Lost { what: str }
+
+linear struct Rig {
+    near: surang.net.Loop
+    far: surang.net.Loop
+    relay: Relay
+    stalled: Vec<u64>
+    allocs: u64
+    cert: str
+}
+
+struct Frame {
+    tag: surang.wire.Tag
+    id: u32
+    body: Vec<u8>
+}
+
+struct Guest {
+    slot: u64
+    challenge: Vec<u8>
+    frames: Vec<Frame>
+}
+
+fn lab_options(dir: str, port: u16) -> Options {
+    let any = std.sys.SocketAddr.localhost(0)
+    Options {
+        domain: "relay.test", token: TOKEN, link: any, cert: "$dir/cert.pem", key: "$dir/key.pem", http: .Some(any), https: .Some(any),
+        behind_proxy: false, first_port: port, last_port: port + 7, status: .Some(any), max_streams: 256,
+    }
+}
+
+fn with_rig(tweak: fn(mut Options) -> (), body: (mut Rig) -> Result<(), Lost>) needs { Lab, std.test.Asserts } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("surang")?
+    let result = try run_rig(dir.path(), tweak, body)
+    std.r#test.TempDir.close_quiet(move dir)
+    if result is .Err(Lost { what }) { std.test.fail_msg(what) }
+}
+
+fn run_rig(dir: str, tweak: fn(mut Options) -> (), body: (mut Rig) -> Result<(), Lost>) needs { Lab } fails { Lost } {
+    try {
+        std.sys.write_text("$dir/cert.pem", surang.net.TEST_CHAIN)?
+        std.sys.write_text("$dir/key.pem", surang.net.TEST_KEY)?
+    } catch { e => fail Lost { what: io_text(e) } }
+    let far = surang.net.Loop.open() catch { e => fail Lost { what: io_text(e) } }
+    let port = own_ports(mut far)
+    let options = lab_options(dir, port + 1)
+    tweak(mut options)
+    let near = surang.net.Loop.open() catch {
+        e => {
+            far.shutdown()
+            fail Lost { what: io_text(e) }
+        }
+    }
+    let relay = Relay.start(mut near, options) catch {
+        Stop { why } => {
+            near.shutdown()
+            far.shutdown()
+            fail Lost { what: why }
+        }
+    }
+    let b = Rig { near: move near, far: move far, relay: move relay, stalled: [], allocs: 0, cert: "$dir/cert.pem" }
+    let result = try {
+        trust_relay(mut b)?
+        body(mut b)?
+    }
+    let Rig { near, far, .. } = move b
+    near.shutdown()
+    far.shutdown()
+    result?
+}
+
+fn own_ports(mut far: surang.net.Loop) -> u16 needs { Lab } {
+    for _ in 0..100 {
+        let port = (10000 + (std.rand.below(4000) ?? 0) * 9).to_u16()
+        if (try far.listen(std.sys.SocketAddr.localhost(port))).is_ok() { return port }
+    }
+    0
+}
+
+fn trust_relay(mut b: Rig) fails { Lost } {
+    let roots = tls.TrustStore.from_pem(std.bytes.of_str(surang.net.TEST_ROOT)) catch { _ => fail Lost { what: "test root" } }
+    let name = tls.ServerName.parse("relay.test") catch { _ => fail Lost { what: "test name" } }
+    b.far.trust(move name, move roots)
+}
+
+fn step(mut b: Rig) needs { Lab } fails { Lost } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: MS.to_i64() })
+    let before = std.perf.heap_allocs()
+    b.relay.turn(mut b.near, 0) catch { _ => fail Lost { what: "the relay's loop" } }
+    b.allocs += std.perf.heap_allocs() - before
+    b.far.wait(MS / 4) catch { _ => fail Lost { what: "the far loop" } }
+    while b.far.next() is .Some(_) {}
+    for i in 0..b.far.slots.len() {
+        if !b.far.is_open(i) || b.far.slots[i].opening { continue }
+        if !b.stalled.contains(i) { b.far.fill(i, 4_194_304) }
+        let _ = b.far.flush(i)
+    }
+}
+
+fn steps(mut b: Rig, count: u64) needs { Lab } fails { Lost } { for _ in 0..count { step(mut b)? } }
+
+fn later(mut b: Rig, seconds: u64) needs { Lab } fails { Lost } {
+    std.sys.Clock.Test.advance(std.time.Duration { ns: (seconds * SECOND).to_i64() })
+    steps(mut b, 8)?
+}
+
+fn pass_time(mut b: Rig, seconds: u64, links: [u64]) needs { Lab } fails { Lost } {
+    for _ in 0..(seconds + 9) / 10 {
+        for i in links { surang.wire.push_pong(mut b.far.slots[i].tx, 0) }
+        steps(mut b, 8)?
+        later(mut b, 10)?
+    }
+}
+
+fn dial_at(mut b: Rig, port: u16, secure: bool) -> u64 needs { Lab } fails { Lost } {
+    b.far.dial(std.sys.SocketAddr.localhost(port), secure, TODAY) catch { _ => fail Lost { what: "dialing" } }
+}
+
+fn caller_at(mut b: Rig, port: u16) -> u64 needs { Lab } fails { Lost } {
+    let i = b.far.dial_packets(std.sys.SocketAddr.localhost(port)) catch { _ => fail Lost { what: "udp" } }
+    b.stalled.push(i)
+    i
+}
+
+fn say(mut b: Rig, i: u64, text: str) { b.far.slots[i].tx.push_str(text) }
+
+fn heard(b: Rig, i: u64) -> str { std.text.from_utf8_lossy(b.far.slots[i].rx) }
+
+fn forget(mut b: Rig, i: u64) { b.far.slots[i].rx.clear() }
+
+fn gone(b: Rig, i: u64) -> bool { b.far.slots[i].ended || b.far.slots[i].broken }
+
+fn await_gone(mut b: Rig, i: u64) needs { Lab } fails { Lost } {
+    for _ in 0..PATIENCE {
+        if gone(b, i) { return }
+        step(mut b)?
+    }
+    fail Lost { what: "a connection that should have closed is open, it heard: ${heard(b, i)}" }
+}
+
+fn await_text(mut b: Rig, i: u64, text: str) needs { Lab } fails { Lost } {
+    for _ in 0..PATIENCE {
+        if heard(b, i).contains(text) { return }
+        step(mut b)?
+    }
+    fail Lost { what: "never heard $text, only: ${heard(b, i)}" }
+}
+
+fn await_bytes(mut b: Rig, i: u64, count: u64) needs { Lab } fails { Lost } {
+    for _ in 0..PATIENCE {
+        if b.far.slots[i].rx.len() >= count { return }
+        step(mut b)?
+    }
+    fail Lost { what: "heard ${b.far.slots[i].rx.len()} bytes of $count" }
+}
+
+fn collect(mut b: Rig, mut g: Guest) fails { Lost } {
+    let at: u64 = 0
+    let input = std.mem.replace(mut b.far.slots[g.slot].rx, std.bytes.Bytes.new())
+    loop {
+        let head = surang.wire.next(input.view_of()[at..]) catch { _ => fail Lost { what: "the relay sent a bad frame" } }
+        let .Some(head) = head else { break }
+        g.frames.push(Frame { tag: head.tag, id: head.id, body: input.view_of()[at + surang.wire.HEAD..at + head.size()].to_vec() })
+        at += head.size()
+    }
+    input.consume(at)
+    b.far.slots[g.slot].rx = move input
+}
+
+fn await_frame(mut b: Rig, mut g: Guest, tag: surang.wire.Tag) -> Frame needs { Lab } fails { Lost } {
+    for _ in 0..PATIENCE {
+        collect(mut b, mut g)?
+        for n in 0..g.frames.len() {
+            if g.frames[n].tag == tag { return g.frames.remove(n) catch { _ => fail Lost { what: "frame" } } }
+        }
+        if gone(b, g.slot) { break }
+        step(mut b)?
+    }
+    fail Lost { what: "no ${std.text.show(tag)} frame came" }
+}
+
+fn has_frame(mut b: Rig, mut g: Guest, tag: surang.wire.Tag) -> bool fails { Lost } {
+    collect(mut b, mut g)?
+    g.frames.any({ f => f.tag == tag })
+}
+
+fn await_data(mut b: Rig, mut g: Guest, id: u32, count: u64) -> str needs { Lab } fails { Lost } {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..PATIENCE {
+        collect(mut b, mut g)?
+        for f in g.frames { if f.tag == .Data && f.id == id { got.push_bytes(f.body) } }
+        g.frames.retain { f => f.tag != .Data || f.id != id }
+        if got.len() >= count { return std.text.from_utf8_lossy(got) }
+        step(mut b)?
+    }
+    fail Lost { what: "the service got ${got.len()} bytes of $count" }
+}
+
+fn await_tail(mut b: Rig, mut g: Guest, id: u32, tail: str) -> str needs { Lab } fails { Lost } {
+    let got = ""
+    for _ in 0..PATIENCE {
+        got.push(await_data(mut b, mut g, id, 1)?)
+        if got.ends_with(tail) { return got }
+    }
+    fail Lost { what: "the service never got $tail, only $got" }
+}
+
+fn await_open(mut b: Rig, mut g: Guest) -> u32 needs { Lab } fails { Lost } { await_frame(mut b, mut g, .Open)?.id }
+
+fn cause_in(f: Frame) -> surang.wire.Cause fails { Lost } {
+    let decoded = surang.wire.decode(surang.wire.Head { tag: f.tag, id: f.id, len: f.body.len() }, f.body) catch { _ => fail Lost { what: "cause" } }
+    if decoded is .Reset(cause) { cause } else { fail Lost { what: "cause" } }
+}
+
+fn answer(mut b: Rig, g: Guest, id: u32, text: str) { surang.wire.push_data(mut b.far.slots[g.slot].tx, id, text) }
+
+fn finish(mut b: Rig, g: Guest, id: u32) { surang.wire.push_end(mut b.far.slots[g.slot].tx, id) }
+
+fn quit(mut b: Rig, g: Guest, id: u32, cause: surang.wire.Cause) { surang.wire.push_reset(mut b.far.slots[g.slot].tx, id, cause) }
+
+fn knock(mut b: Rig, session: str, token: str) -> Guest needs { Lab } fails { Lost } {
+    let g = Guest { slot: dial_at(mut b, b.near.port(0), true)?, challenge: [], frames: [] }
+    g.challenge = await_frame(mut b, mut g, .Challenge)?.body
+    let raw = std.bytes.Bytes.new()
+    let _ = raw.push_hex_decoded(session) catch { _ => fail Lost { what: "session" } }
+    let proof = surang.auth.login_proof(token, g.challenge, raw)
+    surang.wire.push_login(mut b.far.slots[g.slot].tx, surang.wire.Login { version: 1, session: session.clone(), proof })
+    g
+}
+
+fn join(mut b: Rig, session: str) -> Guest needs { Lab } fails { Lost } {
+    let g = knock(mut b, session, TOKEN)?
+    let _ = await_frame(mut b, mut g, .Welcome)?
+    g
+}
+
+fn spec_of(kind: surang.wire.Kind, name: str) -> surang.wire.Spec { surang.wire.Spec { kind, name: name.clone() } }
+
+fn ask_for(mut b: Rig, mut g: Guest, id: u32, spec: surang.wire.Spec) -> Result<str, str> needs { Lab } fails { Lost } {
+    surang.wire.push_claim(mut b.far.slots[g.slot].tx, id, spec)
+    for _ in 0..PATIENCE {
+        collect(mut b, mut g)?
+        for n in 0..g.frames.len() {
+            let tag = g.frames[n].tag
+            if g.frames[n].id != id || !(tag is .Granted | .Denied) { continue }
+            let f = g.frames.remove(n) catch { _ => fail Lost { what: "frame" } }
+            let decoded = surang.wire.decode(surang.wire.Head { tag, id, len: f.body.len() }, f.body) catch { _ => fail Lost { what: "verdict" } }
+            match decoded {
+                .Granted(grant) => return .Ok(grant.address.clone())
+                .Denied(refusal) => return .Err(refusal.reason.clone())
+                _ => {}
+            }
+        }
+        step(mut b)?
+    }
+    fail Lost { what: "no verdict on a claim" }
+}
+
+fn claim_ok(mut b: Rig, mut g: Guest, id: u32, spec: surang.wire.Spec) -> str needs { Lab } fails { Lost } {
+    match ask_for(mut b, mut g, id, spec)? {
+        .Ok(address) => address.clone()
+        .Err(why) => fail Lost { what: "denied: $why" }
+    }
+}
+
+fn port_in(address: str) -> u16 fails { Lost } {
+    let colon = address.find(":") catch { _ => fail Lost { what: "no port in $address" } }
+    (std.num.parse_u64(address[colon + 1..]) catch { _ => fail Lost { what: "no port in $address" } }).to_u16()
+}
+
+fn vanish(mut b: Rig, g: Guest) needs { Lab } fails { Lost } {
+    b.far.close(g.slot)
+    steps(mut b, 20)?
+}
+
+fn live_streams(b: Rig) -> u64 { b.relay.streams.len() - b.relay.free_streams.len() }
+
+fn live_links(b: Rig) -> u64 { b.relay.links.len() - b.relay.free_links.len() }
+
+fn as_is(mut _o: Options) {}

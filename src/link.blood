@@ -1,0 +1,248 @@
+namespace surang.relay
+
+const LOGIN_TIME: u64 = 10 * SECOND
+const LINGER: u64 = 2 * SECOND
+const PING_EVERY: u64 = 15 * SECOND
+const SILENT: u64 = 45 * SECOND
+const LOGIN_READ: u64 = 32768
+const LINK_READ: u64 = 262144
+const LINK_STUCK: u64 = 8_388_608
+const MAX_JOINING: u64 = 256
+const MAX_LINKS: u64 = 1024
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Shaking
+    Joining
+    Up
+    Leaving
+}
+
+priv struct Link {
+    live: bool = false
+    slot: u64 = 0
+    stage: Stage = .Shaking
+    ip: Option<std.sys.IpAddr> = .None
+    challenge: [u8; 32] = [0; 32]
+    session: str = ""
+    since: u64 = 0
+    heard_at: u64 = 0
+    pinged_at: u64 = 0
+    next_id: u64 = 2
+    last_odd: u32 = 0
+    streams: std.SecureMap<u32, u64>
+    tunnels: std.SecureMap<u32, u64>
+    blocked: Vec<u64> = []
+}
+
+priv fn ip_text(ip: Option<std.sys.IpAddr>) -> str {
+    match ip {
+        .Some(known) => known.text()
+        .None => "unknown"
+    }
+}
+
+priv fn blank_link(r: Relay) -> Link {
+    Link { streams: std.SecureMap.with_key(r.key), tunnels: std.SecureMap.with_key(r.key) }
+}
+
+priv fn greet_link(mut l: surang.net.Loop, mut r: Relay, i: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } {
+    if r.joining >= MAX_JOINING {
+        l.close(i)
+        return
+    }
+    r.joining += 1
+    let fresh = Link { live: true, slot: i, ip: l.peer(i), since: r.now, ..blank_link(r) }
+    let k = r.free_links.try_pop() ?? r.links.len()
+    if k == r.links.len() { r.links.push(move fresh) } else { r.links[k] = move fresh }
+    cast(mut r, i, .Link(k))
+}
+
+priv fn link_event(mut l: surang.net.Loop, mut r: Relay, k: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, tls.Tls } {
+    let i = r.links[k].slot
+    if l.slots[i].broken {
+        drop_link(mut l, mut r, k, "connection lost")
+        return
+    }
+    if l.slots[i].opening { return }
+    if r.links[k].stage == .Leaving {
+        l.fill(i, LOGIN_READ)
+        l.slots[i].rx.clear()
+        mark(mut r, i)
+        return
+    }
+    if r.links[k].stage == .Shaking && !challenge(mut l, mut r, k) {
+        drop_link(mut l, mut r, k, "no random numbers")
+        return
+    }
+    l.fill(i, if r.links[k].stage == .Up { LINK_READ } else { LOGIN_READ })
+    let rx = std.mem.replace(mut l.slots[i].rx, std.bytes.Bytes.new())
+    if rx.len() > 0 { r.links[k].heard_at = r.now }
+    let at: u64 = 0
+    let result = try read_frames(mut l, mut r, k, rx, mut at)
+    rx.consume(at)
+    l.slots[i].rx = move rx
+    if result.is_err() {
+        drop_link(mut l, mut r, k, "it sent a bad frame")
+    } else if l.slots[i].broken || l.slots[i].ended {
+        drop_link(mut l, mut r, k, "connection lost")
+    } else {
+        if l.has_more(i) { r.later.push(i) }
+        mark(mut r, i)
+    }
+}
+
+priv fn challenge(mut l: surang.net.Loop, mut r: Relay, k: u64) -> bool needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return false }
+    for n in 0..32u64 { r.links[k].challenge[n] = bytes[n] }
+    surang.wire.push_challenge(mut l.slots[r.links[k].slot].tx, r.links[k].challenge)
+    r.links[k].stage = .Joining
+    true
+}
+
+priv fn read_frames(mut l: surang.net.Loop, mut r: Relay, k: u64, input: [u8], mut at: u64) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    while r.links[k].stage != .Leaving && surang.wire.next(input[at..])? is .Some(head) {
+        let body = input[at + surang.wire.HEAD..at + head.size()]
+        at += head.size()
+        if r.links[k].stage == .Joining {
+            let .Login(login) = surang.wire.decode(head, body)? else { fail surang.wire.BadFrame {} }
+            log_in(mut l, mut r, k, login)
+        } else if head.tag == .Data {
+            if stream_of(r, k, head.id)? is .Some(s) { on_data(mut l, mut r, s, body)? }
+        } else if head.tag == .Packet {
+            if stream_of(r, k, head.id)? is .Some(s) { on_packet(l, mut r, s, body)? }
+        } else {
+            obey(mut l, mut r, k, head.id, surang.wire.decode(head, body)?)?
+        }
+    }
+}
+
+priv fn stream_of(r: Relay, k: u64, id: u32) -> Option<u64> fails { surang.wire.BadFrame } {
+    let found = r.links[k].streams.get_cloned(id)
+    if found is .Some(_) { return found }
+    let known = if id % 2 == 0 { id.to_u64() < r.links[k].next_id } else { id <= r.links[k].last_odd }
+    if !known { fail surang.wire.BadFrame {} }
+    .None
+}
+
+priv fn obey(mut l: surang.net.Loop, mut r: Relay, k: u64, id: u32, control: surang.wire.Control) needs { std.sys.Net, std.sys.Poll, std.os.Libc, tls.Tls } fails { surang.wire.BadFrame } {
+    match control {
+        .Claim(spec) => claim(mut l, mut r, k, id, spec)?
+        .Release => if r.links[k].tunnels.get_cloned(id) is .Some(t) { drop_tunnel(mut l, mut r, t, false) }
+        .Reach(reaching) => reach(mut l, mut r, k, id, reaching)?
+        .End => if stream_of(r, k, id)? is .Some(s) { on_end(mut l, mut r, s)? }
+        .Reset(cause) => if stream_of(r, k, id)? is .Some(s) { lose(mut l, mut r, s, cause) }
+        .Credit(bytes) => if stream_of(r, k, id)? is .Some(s) {
+            if r.streams[s].mate is .Caller(_) { fail surang.wire.BadFrame {} }
+            r.streams[s].flow.credited(bytes)?
+            pump(mut l, mut r, s)
+        }
+        .Ping(stamp) => surang.wire.push_pong(mut l.slots[r.links[k].slot].tx, stamp)
+        .Pong(_) => {}
+        .Challenge(_) | .Login(_) | .Welcome(_) | .Refuse(_) | .Granted(_) | .Denied(_) | .Open(_) => fail surang.wire.BadFrame {}
+    }
+}
+
+priv fn log_in(mut l: surang.net.Loop, mut r: Relay, k: u64, login: surang.wire.Login) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !surang.auth.login_ok(r.options.token, r.links[k].challenge, login.session, login.proof) {
+        refuse(mut l, mut r, k, "token", "wrong token")
+        return
+    }
+    if login.version != surang.wire.VERSION {
+        refuse(mut l, mut r, k, "version", "this relay speaks version ${surang.wire.VERSION} of the protocol")
+        return
+    }
+    if r.links.len() - r.free_links.len() - r.joining >= MAX_LINKS {
+        refuse(mut l, mut r, k, "full", "the relay has too many clients")
+        return
+    }
+    for old in 0..r.links.len() {
+        if r.links[old].live && r.links[old].stage == .Up && r.links[old].session == login.session {
+            drop_link(mut l, mut r, old, "it logged in again")
+        }
+    }
+    r.joining -= 1
+    r.links[k].stage = .Up
+    r.links[k].session = login.session.clone()
+    r.links[k].since = r.now
+    r.links[k].pinged_at = r.now
+    let welcome = surang.wire.Welcome { version: surang.wire.VERSION, domain: r.options.domain.clone() }
+    surang.wire.push_welcome(mut l.slots[r.links[k].slot].tx, welcome)
+    r.notes.push("link up: ${ip_text(r.links[k].ip)}")
+}
+
+priv fn refuse(mut l: surang.net.Loop, mut r: Relay, k: u64, reason: str, message: str) {
+    let i = r.links[k].slot
+    surang.wire.push_refuse(mut l.slots[i].tx, surang.wire.Refusal { reason: reason.clone(), message: message.clone() })
+    r.joining -= 1
+    r.links[k].stage = .Leaving
+    r.links[k].since = r.now
+    l.slots[i].finishing = true
+    mark(mut r, i)
+}
+
+priv fn drop_link(mut l: surang.net.Loop, mut r: Relay, k: u64, why: str) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let stage = r.links[k].stage
+    if stage == .Shaking || stage == .Joining { r.joining -= 1 }
+    if stage == .Up {
+        r.links[k].stage = .Leaving
+        for t in r.links[k].tunnels.values() { drop_tunnel(mut l, mut r, t, true) }
+        for s in r.links[k].streams.values() { if r.streams[s].live { lose(mut l, mut r, s, .Unreachable) } }
+        r.notes.push("link down: ${ip_text(r.links[k].ip)}, $why")
+    }
+    hang_up(mut l, mut r, r.links[k].slot)
+    r.links[k] = blank_link(r)
+    r.free_links.push(k)
+}
+
+priv fn flush_link(mut l: surang.net.Loop, mut r: Relay, k: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let i = r.links[k].slot
+    let _ = l.flush(i)
+    if l.slots[i].broken {
+        drop_link(mut l, mut r, k, "connection lost")
+    } else if l.backlog(i) > LINK_STUCK {
+        drop_link(mut l, mut r, k, "it does not read")
+    } else if r.links[k].stage == .Leaving && l.slots[i].shut && l.slots[i].ended {
+        drop_link(mut l, mut r, k, "")
+    } else if r.links[k].blocked.len() > 0 && l.backlog(i) < surang.flow.LINK_LIMIT {
+        r.eased.push(k)
+    }
+}
+
+priv fn resume_link(mut l: surang.net.Loop, mut r: Relay, k: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    if !r.links[k].live { return }
+    let i = r.links[k].slot
+    let waiting = std.mem.take(mut r.links[k].blocked)
+    let n: u64 = 0
+    while n < waiting.len() && l.backlog(i) < surang.flow.LINK_LIMIT {
+        let s = waiting[n]
+        n += 1
+        r.streams[s].blocked = false
+        pump(mut l, mut r, s)
+    }
+    waiting.drop_front(n)
+    waiting.append_copy(r.links[k].blocked)
+    r.links[k].blocked = move waiting
+    mark(mut r, i)
+}
+
+priv fn sweep_link(mut l: surang.net.Loop, mut r: Relay, k: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } {
+    let i = r.links[k].slot
+    let age = r.now - r.links[k].since
+    match r.links[k].stage {
+        .Shaking | .Joining => if age >= LOGIN_TIME { drop_link(mut l, mut r, k, "") }
+        .Leaving => if age >= LINGER { drop_link(mut l, mut r, k, "") }
+        .Up => {
+            if r.now - r.links[k].heard_at >= SILENT {
+                drop_link(mut l, mut r, k, "it fell silent")
+                return
+            }
+            if r.now - r.links[k].pinged_at >= PING_EVERY {
+                r.links[k].pinged_at = r.now
+                surang.wire.push_ping(mut l.slots[i].tx, r.now)
+                mark(mut r, i)
+            }
+            l.rest(i)
+        }
+    }
+}

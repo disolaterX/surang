@@ -1,0 +1,558 @@
+namespace surang.relay
+
+fn proxied(mut o: Options) { o.behind_proxy = true }
+
+fn visitor(mut b: Rig) -> u64 needs { Lab } fails { Lost } { dial_at(mut b, b.near.port(1), false)? }
+
+fn get(path: str) -> str { "GET $path HTTP/1.1\r\nHost: demo.relay.test\r\n\r\n" }
+
+fn warm(mut b: Rig, mut g: Guest, v: u64) -> u32 needs { Lab } fails { Lost } {
+    say(mut b, v, get("/warm"))
+    let id = await_open(mut b, mut g)?
+    let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+    answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nwarm")
+    await_text(mut b, v, "\r\n\r\nwarm")?
+    steps(mut b, 3)?
+    forget(mut b, v)
+    id
+}
+
+fn await_report(mut b: Rig, path: str) -> str needs { Lab } fails { Lost } {
+    let v = dial_at(mut b, b.near.port(3), false)?
+    say(mut b, v, "GET $path HTTP/1.1\r\nHost: x\r\n\r\n")
+    await_gone(mut b, v)?
+    heard(b, v)
+}
+
+test "a request reaches the service rewritten, and streams are used again" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, "GET /a?b HTTP/1.1\r\nHost: Demo.relay.test\r\nX-Forwarded-For: 6.6.6.6\r\nX-Real-IP: 6.6.6.6\r\nX-Mine: 1\r\n\r\n")
+            let id = await_open(mut b, mut g)?
+            let got = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            assert got.starts_with("GET /a?b HTTP/1.1\r\nHost: Demo.relay.test\r\n") && got.contains("X-Mine: 1\r\n") && !got.contains("6.6.6.6")
+            assert got.contains("X-Forwarded-For: 127.0.0.1\r\nX-Forwarded-Proto: http\r\nX-Forwarded-Host: Demo.relay.test\r\n")
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await_text(mut b, v, "\r\n\r\nok")?
+            steps(mut b, 3)?
+            for n in 0..3 {
+                forget(mut b, v)
+                say(mut b, v, get("/again"))
+                let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+                answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n$n")
+                await_text(mut b, v, "\r\n\r\n$n")?
+            }
+            let w = visitor(mut b)?
+            say(mut b, w, get("/other"))
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            assert !has_frame(mut b, mut g, .Open)? && b.relay.places[0].total == 5
+        } }?
+    }
+}
+
+test "requests sent at once are answered in order" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            for n in 0..4 { say(mut b, v, get("/$n")) }
+            let id = await_open(mut b, mut g)?
+            for n in 0..4 {
+                let got = await_tail(mut b, mut g, id, "\r\n\r\n")?
+                assert got.starts_with("GET /$n ") && got.split("GET ").len() == 2
+                answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n$n")
+            }
+            await_text(mut b, v, "\r\n\r\n3")?
+            let all = heard(b, v)
+            let last = 0
+            for n in 0..4 {
+                let at = all.find("\r\n\r\n$n") ?? 0
+                assert at > last
+                last = at
+            }
+        } }?
+    }
+}
+
+test "heads and chunks may arrive in crumbs, on both sides" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            let request = "POST /up HTTP/1.1\r\nHost: demo.relay.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+            for n in 0..request.len() {
+                say(mut b, v, request[n..n + 1])
+                step(mut b)?
+            }
+            let id = await_open(mut b, mut g)?
+            assert await_tail(mut b, mut g, id, "0\r\n\r\n")?.contains("5\r\nhello\r\n")
+            let reply = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n"
+            for n in 0..reply.len() {
+                answer(mut b, g, id, reply[n..n + 1])
+                step(mut b)?
+            }
+            await_text(mut b, v, "0\r\n\r\n")?
+            assert heard(b, v) == reply
+            forget(mut b, v)
+            say(mut b, v, get("/next"))
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+        } }?
+    }
+}
+
+test "requests that are not valid HTTP get an answer and nothing reaches the service" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let host = "Host: demo.relay.test\r\n"
+            let cases: Vec<(str, str)> = [
+                ("GET / HTTP/1.1\r\n\r\n", "400"),
+                ("nonsense\r\n\r\n", "400"),
+                ("POST / HTTP/1.1\r\n${host}Content-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n", "400"),
+                ("POST / HTTP/1.1\r\n${host}Content-Length: 99999999999999999999999\r\n\r\n", "413"),
+                ("GET / HTTP/1.1\r\n${host}X: ${"a".repeat(40000)}\r\n\r\n", "431"),
+                ("GET / HTTP/1.1\r\n$host${"A: b\r\n".repeat(200)}\r\n", "431"),
+                ("GET / HTTP/2.0\r\n$host\r\n", "505"),
+                ("GET / HTTP/1.1\r\nHost: nobody.relay.test\r\n\r\n", "404"),
+                ("GET / HTTP/1.1\r\nHost: relay.test\r\n\r\n", "404"),
+            ]
+            for (request, status) in cases {
+                let v = visitor(mut b)?
+                say(mut b, v, request)
+                await_text(mut b, v, "</p>")?
+                std.test.assert_msg(heard(b, v).starts_with("HTTP/1.1 $status "), "wanted $status, got ${heard(b, v)}")
+                await_gone(mut b, v)?
+            }
+            assert !has_frame(mut b, mut g, .Open)? && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a body that breaks its framing ends the request" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, "POST / HTTP/1.1\r\nHost: demo.relay.test\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n")
+            await_text(mut b, v, "HTTP/1.1 400 ")?
+            let _ = await_frame(mut b, mut g, .Reset)?
+            assert live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a dead idle stream is replaced once, and only for a request without a body" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            let id = warm(mut b, mut g, v)?
+            say(mut b, v, get("/retry"))
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            finish(mut b, g, id)
+            let second = await_open(mut b, mut g)?
+            assert await_tail(mut b, mut g, second, "\r\n\r\n")?.starts_with("GET /retry ")
+            quit(mut b, g, second, .Cancelled)
+            await_text(mut b, v, "HTTP/1.1 502 ")?
+            assert !has_frame(mut b, mut g, .Open)?
+            let w = visitor(mut b)?
+            let id = warm(mut b, mut g, w)?
+            say(mut b, w, "POST /once HTTP/1.1\r\nHost: demo.relay.test\r\nContent-Length: 2\r\n\r\nhi")
+            let _ = await_tail(mut b, mut g, id, "hi")?
+            quit(mut b, g, id, .Cancelled)
+            await_text(mut b, w, "HTTP/1.1 502 ")?
+            assert !has_frame(mut b, mut g, .Open)? && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "an idle stream leaves after three seconds, or when the service closes it" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            let id = warm(mut b, mut g, v)?
+            assert b.relay.tunnels[0].idle.len() == 1
+            later(mut b, 4)?
+            assert await_frame(mut b, mut g, .Reset)?.id == id && live_streams(b) == 0
+            let id = warm(mut b, mut g, v)?
+            finish(mut b, g, id)
+            assert await_frame(mut b, mut g, .End)?.id == id
+            assert live_streams(b) == 0 && b.relay.tunnels[0].idle.len() == 0 && !gone(b, v)
+        } }?
+    }
+}
+
+test "an upgraded connection carries raw bytes, first ones included" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, "GET /ws HTTP/1.1\r\nHost: demo.relay.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nearly")
+            let id = await_open(mut b, mut g)?
+            assert await_tail(mut b, mut g, id, "\r\n\r\n")?.contains("Upgrade: websocket")
+            answer(mut b, g, id, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\nfirst")
+            await_text(mut b, v, "\r\n\r\nfirst")?
+            assert await_data(mut b, mut g, id, 5)? == "early"
+            pass_time(mut b, 90, [g.slot])?
+            say(mut b, v, "\x01\x02")
+            assert await_data(mut b, mut g, id, 2)? == "\x01\x02"
+            answer(mut b, g, id, "last")
+            finish(mut b, g, id)
+            await_gone(mut b, v)?
+            steps(mut b, 5)?
+            assert heard(b, v).ends_with("firstlast") && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "answers without a body, interim answers and answers that end with the connection" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, "HEAD /h HTTP/1.1\r\nHost: demo.relay.test\r\n\r\n")
+            let id = await_open(mut b, mut g)?
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n")
+            await_text(mut b, v, "500\r\n\r\n")?
+            steps(mut b, 3)?
+            say(mut b, v, "POST /c HTTP/1.1\r\nHost: demo.relay.test\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\n")
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            answer(mut b, g, id, "HTTP/1.1 100 Continue\r\n\r\n")
+            await_text(mut b, v, "100 Continue")?
+            say(mut b, v, "abc")
+            assert await_data(mut b, mut g, id, 3)? == "abc"
+            answer(mut b, g, id, "HTTP/1.1 204 No Content\r\n\r\n")
+            await_text(mut b, v, "204 No Content")?
+            steps(mut b, 3)?
+            say(mut b, v, get("/until-close"))
+            let _ = await_tail(mut b, mut g, id, "\r\n\r\n")?
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\n\r\nall of ")
+            answer(mut b, g, id, "it")
+            finish(mut b, g, id)
+            await_gone(mut b, v)?
+            assert heard(b, v).ends_with("\r\n\r\nall of it") && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "an answer that is not HTTP, or comes too late, becomes an error page" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, get("/"))
+            let id = await_open(mut b, mut g)?
+            answer(mut b, g, id, "SSH-2.0-OpenSSH_9.9\r\n\r\n")
+            await_text(mut b, v, "HTTP/1.1 502 ")?
+            let w = visitor(mut b)?
+            say(mut b, w, get("/slow"))
+            let _ = await_open(mut b, mut g)?
+            pass_time(mut b, 40, [g.slot])?
+            assert heard(b, w).is_empty()
+            pass_time(mut b, 30, [g.slot])?
+            await_text(mut b, w, "HTTP/1.1 504 ")?
+            let x = visitor(mut b)?
+            say(mut b, x, get("/refused"))
+            quit(mut b, g, await_open(mut b, mut g)?, .Refused)
+            await_text(mut b, x, "HTTP/1.1 502 ")?
+            assert live_streams(b) == 0
+        } }?
+    }
+}
+
+test "a visitor who leaves early frees the stream" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, get("/endless"))
+            let id = await_open(mut b, mut g)?
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 9000000\r\n\r\nsome")
+            await_text(mut b, v, "some")?
+            b.far.close(v)
+            for _ in 0..5 {
+                answer(mut b, g, id, "more")
+                steps(mut b, 3)?
+            }
+            assert await_frame(mut b, mut g, .Reset)?.id == id && live_streams(b) == 0
+            let w = visitor(mut b)?
+            say(mut b, w, "POST / HTTP/1.1\r\nHost: demo.relay.test\r\nContent-Length: 100\r\n\r\npart")
+            let id = await_open(mut b, mut g)?
+            b.far.close(w)
+            assert await_frame(mut b, mut g, .Reset)?.id == id
+            steps(mut b, 3)?
+            assert live_streams(b) == 0 && !gone(b, g.slot)
+        } }?
+    }
+}
+
+test "a client that vanishes in the middle of an answer cuts it short" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, get("/"))
+            let id = await_open(mut b, mut g)?
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf")
+            await_text(mut b, v, "half")?
+            let w = visitor(mut b)?
+            say(mut b, w, get("/"))
+            let _ = await_open(mut b, mut g)?
+            vanish(mut b, g)?
+            await_gone(mut b, v)?
+            assert heard(b, v).ends_with("half")
+            await_text(mut b, w, "HTTP/1.1 502 ")?
+            let x = visitor(mut b)?
+            say(mut b, x, get("/"))
+            await_text(mut b, x, "HTTP/1.1 502 ")?
+            later(mut b, 3)?
+            assert live_streams(b) == 0 && b.relay.webs.len() == b.relay.free_webs.len()
+        } }?
+    }
+}
+
+test "an answer before the body is whole ends the connection after it" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = visitor(mut b)?
+            say(mut b, v, "POST / HTTP/1.1\r\nHost: demo.relay.test\r\nContent-Length: 100\r\n\r\npart")
+            let id = await_open(mut b, mut g)?
+            let _ = await_tail(mut b, mut g, id, "part")?
+            answer(mut b, g, id, "HTTP/1.1 413 Content Too Large\r\nContent-Length: 2\r\n\r\nno")
+            await_gone(mut b, v)?
+            assert heard(b, v).ends_with("\r\n\r\nno") && live_streams(b) == 0
+        } }?
+    }
+}
+
+test "passwords and allow lists are checked before the service hears anything" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, surang.wire.Spec { login: "kim:open:sesame", ..spec_of(.Http, "demo") })?
+            let _ = claim_ok(mut b, mut g, 2, surang.wire.Spec { allow: ["203.0.113.0/24"], ..spec_of(.Http, "closed") })?
+            for wrong in ["", "Authorization: Basic %%%\r\n", "Authorization: Basic ${std.enc.base64_str("kim:open:sesam", .Standard)}\r\n"] {
+                let v = visitor(mut b)?
+                say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\n$wrong\r\n")
+                await_text(mut b, v, "HTTP/1.1 401 ")?
+                assert heard(b, v).contains("WWW-Authenticate: Basic ")
+            }
+            let v = visitor(mut b)?
+            say(mut b, v, "GET / HTTP/1.1\r\nHost: closed.relay.test\r\n\r\n")
+            await_text(mut b, v, "HTTP/1.1 403 ")?
+            assert !has_frame(mut b, mut g, .Open)?
+            let v = visitor(mut b)?
+            say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nAuthorization: Basic ${std.enc.base64_str("kim:open:sesame", .Standard)}\r\n\r\n")
+            let id = await_open(mut b, mut g)?
+            assert !await_tail(mut b, mut g, id, "\r\n\r\n")?.contains("Authorization")
+        } }?
+    }
+}
+
+test "behind a proxy the last forwarded address decides" {
+    provide { Lab } {
+        with_rig(proxied) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, surang.wire.Spec { allow: ["203.0.113.0/24"], ..spec_of(.Http, "demo") })?
+            let v = visitor(mut b)?
+            say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: 203.0.113.9, 198.51.100.7\r\n\r\n")
+            await_text(mut b, v, "HTTP/1.1 403 ")?
+            let v = visitor(mut b)?
+            say(mut b, v, "GET / HTTP/1.1\r\nHost: demo.relay.test\r\nX-Forwarded-For: 6.6.6.6\r\nX-Forwarded-For: 1.1.1.1, 2.2.2.2, 203.0.113.9\r\nX-Forwarded-Proto: gopher\r\n\r\n")
+            let open = await_frame(mut b, mut g, .Open)?
+            assert std.text.from_utf8_lossy(open.body).contains("203.0.113.9")
+            let got = await_tail(mut b, mut g, open.id, "\r\n\r\n")?
+            assert got.contains("X-Forwarded-For: 1.1.1.1, 2.2.2.2, 203.0.113.9\r\n") && got.contains("X-Forwarded-Proto: https\r\n") && !got.contains("gopher")
+        } }?
+    }
+}
+
+test "too many visitors at once get a 503" {
+    provide { Lab } {
+        with_rig(two_streams) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let one = visitor(mut b)?
+            say(mut b, one, get("/1"))
+            let two = visitor(mut b)?
+            say(mut b, two, get("/2"))
+            let _ = await_open(mut b, mut g)?
+            let _ = await_open(mut b, mut g)?
+            let three = visitor(mut b)?
+            say(mut b, three, get("/3"))
+            await_text(mut b, three, "HTTP/1.1 503 ")?
+            assert !gone(b, one) && !gone(b, two)
+        } }?
+    }
+}
+
+test "shared tunnels take turns and pass over a member that is unreachable" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let first = join(mut b, SESSION)?
+            let second = join(mut b, OTHER)?
+            let shared = surang.wire.Spec { shared: true, ..spec_of(.Http, "demo") }
+            let _ = claim_ok(mut b, mut first, 1, shared)?
+            let _ = claim_ok(mut b, mut second, 1, shared)?
+            for _ in 0..3 {
+                let v = visitor(mut b)?
+                say(mut b, v, get("/"))
+                quit(mut b, first, await_open(mut b, mut first)?, .Unreachable)
+                let id = await_open(mut b, mut second)?
+                let _ = await_tail(mut b, mut second, id, "\r\n\r\n")?
+                for _ in 0..3 {
+                    let w = visitor(mut b)?
+                    say(mut b, w, get("/"))
+                    let _ = await_open(mut b, mut second)?
+                }
+                assert !has_frame(mut b, mut first, .Open)?
+                later(mut b, 11)?
+            }
+        } }?
+    }
+}
+
+test "slow heads get 408, idle visitors leave after 75 seconds" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let slow = visitor(mut b)?
+            say(mut b, slow, "GET / HTTP/1.1\r\nHost: demo")
+            steps(mut b, 5)?
+            let silent = visitor(mut b)?
+            steps(mut b, 5)?
+            let v = visitor(mut b)?
+            let _ = warm(mut b, mut g, v)?
+            pass_time(mut b, 20, [g.slot])?
+            assert heard(b, slow).starts_with("HTTP/1.1 408 ") && gone(b, slow) && gone(b, silent) && !gone(b, v)
+            pass_time(mut b, 40, [g.slot])?
+            assert !gone(b, v)
+            pass_time(mut b, 30, [g.slot])?
+            assert gone(b, v)
+        } }?
+    }
+}
+
+test "a large body crosses both ways and the limit holds" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, surang.wire.Spec { limit: 1_000_000, ..spec_of(.Http, "demo") })?
+            let v = visitor(mut b)?
+            let big = "0123456789".repeat(60000)
+            say(mut b, v, "POST / HTTP/1.1\r\nHost: demo.relay.test\r\nContent-Length: ${big.len()}\r\n\r\n$big")
+            let id = await_open(mut b, mut g)?
+            let began = b.relay.now
+            let got = ""
+            while !got.ends_with(big) {
+                let more = await_data(mut b, mut g, id, 1)?
+                surang.wire.push_credit(mut b.far.slots[g.slot].tx, id, more.len().to_u32())
+                got.push(more)
+            }
+            let took = (b.relay.now - began) / MS
+            assert took >= 280 && took < 3000
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 60000\r\n\r\n")
+            answer(mut b, g, id, big[0..60000])
+            await_text(mut b, v, big[0..60000])?
+        } }?
+    }
+}
+
+test "https visitors are served, and plain text on that port is not" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let v = dial_at(mut b, b.near.port(2), true)?
+            say(mut b, v, get("/"))
+            let id = await_open(mut b, mut g)?
+            assert await_tail(mut b, mut g, id, "\r\n\r\n")?.contains("X-Forwarded-Proto: https\r\n")
+            answer(mut b, g, id, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await_text(mut b, v, "\r\n\r\nok")?
+            let plain = dial_at(mut b, b.near.port(2), false)?
+            say(mut b, plain, get("/"))
+            await_gone(mut b, plain)?
+            let silent = dial_at(mut b, b.near.port(2), false)?
+            steps(mut b, 5)?
+            later(mut b, 11)?
+            await_gone(mut b, silent)?
+            assert !gone(b, g.slot)
+        } }?
+    }
+}
+
+test "the status address shows tunnels as a page, as JSON and as metrics" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let g = join(mut b, SESSION)?
+            let _ = claim_ok(mut b, mut g, 1, spec_of(.Http, "demo"))?
+
+            let _ = warm(mut b, mut g, visitor(mut b)?)?
+            let json = await_report(mut b, "/status.json")?
+            assert json.contains("\"address\":\"https://demo.relay.test\"") && json.contains("\"visitors_total\":1") && json.contains("\"kind\":\"http\"")
+            let page = await_report(mut b, "/")?
+            assert page.contains("<td>https://demo.relay.test") && page.contains("127.0.0.1")
+            let metrics = await_report(mut b, "/metrics")?
+            assert metrics.contains("\nsurang_links 1\n") && metrics.contains("surang_tunnel_visitors_total{kind=\"http\",address=\"https://demo.relay.test\"} 1\n")
+            assert await_report(mut b, "/else")?.starts_with("HTTP/1.1 404 ") && !json.contains(TOKEN)
+            let v = dial_at(mut b, b.near.port(3), false)?
+            say(mut b, v, "POST / HTTP/1.1\r\nHost: x\r\n\r\n")
+            await_text(mut b, v, "HTTP/1.1 405 ")?
+        } }?
+    }
+}
+
+test "a request that two members refuse is not offered to a third" {
+    provide { Lab } {
+        with_rig(as_is) { mut b => try {
+            let shared = surang.wire.Spec { shared: true, ..spec_of(.Http, "demo") }
+            let first = join(mut b, SESSION)?
+            let second = join(mut b, OTHER)?
+            let third = join(mut b, "0123456789abcdef0123456789abcdef")?
+            let _ = claim_ok(mut b, mut first, 1, shared)?
+            let _ = claim_ok(mut b, mut second, 1, shared)?
+            let _ = claim_ok(mut b, mut third, 1, shared)?
+            let v = visitor(mut b)?
+            say(mut b, v, get("/"))
+            quit(mut b, first, await_open(mut b, mut first)?, .Unreachable)
+            quit(mut b, second, await_open(mut b, mut second)?, .Unreachable)
+            await_text(mut b, v, "HTTP/1.1 502 ")?
+            assert !has_frame(mut b, mut third, .Open)?
+        } }?
+    }
+}
