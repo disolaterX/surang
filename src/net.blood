@@ -342,11 +342,6 @@ pub fn Loop.next(mut l: Loop) -> Option<u64> {
     .None
 }
 
-pub fn Loop.is_open(l: Loop, i: u64) -> bool { i < l.slots.len() && l.slots[i].fd >= 0 }
-
-/// A number that differs between two connections that used the same slot.
-pub fn Loop.generation(l: Loop, i: u64) -> u32 { l.slots[i].gen }
-
 /// Whether `fill`, `accept` or `receive` could give more right now.
 pub fn Loop.has_more(l: Loop, i: u64) -> bool { l.slots[i].held || (l.slots[i].can_read && !l.slots[i].ended) }
 

@@ -9,12 +9,10 @@ priv const KEEPS_UP: u64 = 250_000_000
 
 /// Bytes that windows of all streams together may grow by.
 pub struct Pool {
-    priv free: u64
+    free: u64
 }
 
 pub fn Pool.new(bytes: u64) -> Pool { Pool { free: bytes } }
-
-pub fn Pool.free_bytes(p: Pool) -> u64 { p.free }
 
 /// One side of a stream: what it may send, and what the peer may still send to it.
 pub struct Flow {

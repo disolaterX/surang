@@ -286,7 +286,7 @@ test "nobody listening is a broken connection" {
                     let i = l.dial(std.sys.SocketAddr.localhost(port), false, std.sys.Clock.wall())?
                     settle(mut l, i, .None)?
                     assert l.slots[i].broken && !l.slots[i].opening
-                } catch { std.sys.IoError { .. } => {} }
+                } catch { e => assert e.kind is .Other(code) && code == std.os.ECONNREFUSED }
             } catch { e => std.test.fail_msg(std.text.show(e)) }
         }?
     }
@@ -331,14 +331,14 @@ test "a closed slot is used again under a new generation" {
         with_loop(false) { mut l =>
             try {
                 let a = l.bind_packets(std.sys.SocketAddr.localhost(0))?
-                let first = l.generation(a)
+                let first = l.slots[a].gen
                 l.touch(a)
                 l.close(a)
                 l.close(a)
-                assert l.next() is .None && !l.is_open(a)
+                assert l.next() is .None && l.slots[a].fd < 0
                 let b = l.bind_packets(std.sys.SocketAddr.localhost(0))?
-                assert a == b && l.generation(b) != first
-                assert l.is_open(b) && l.next() is .None
+                assert a == b && l.slots[b].gen != first
+                assert l.slots[b].fd >= 0 && l.next() is .None
             } catch { e => std.test.fail_msg(std.text.show(e)) }
         }?
     }

@@ -106,7 +106,7 @@ fn step(mut b: Rig) needs { Lab } fails { Lost } {
     b.far.wait(MS / 4) catch { _ => fail Lost { what: "the far loop" } }
     while b.far.next() is .Some(_) {}
     for i in 0..b.far.slots.len() {
-        if !b.far.is_open(i) || b.far.slots[i].opening { continue }
+        if b.far.slots[i].fd < 0 || b.far.slots[i].opening { continue }
         if !b.stalled.contains(i) { b.far.fill(i, 4_194_304) }
         let _ = b.far.flush(i)
     }

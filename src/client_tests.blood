@@ -220,7 +220,7 @@ test "a request goes to the service and its answer back" {
             assert f.data(2).view_of() == b"the answer"
             f.out { mut o => surang.wire.push_end(mut o, 2) }
             assert until("the stream is over", mut c, mut f) { mut c, mut _f => c.by_id.len() == 0 }
-            assert c.pool.free_bytes() == surang.flow.POOL
+            assert c.pool.free == surang.flow.POOL
             f.say(2, "late bytes")
             steps(5, mut c, mut f)
             assert f.links == 1 && c.stage is .Up

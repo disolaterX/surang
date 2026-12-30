@@ -6,7 +6,7 @@ priv fn ip(text: str) -> std.sys.IpAddr {
 
 priv fn inside(block: str, address: str) -> bool {
     let b = parse(block) catch { BadCidr {} => return false }
-    b.contains(ip(address))
+    allows([b], ip(address))
 }
 
 priv fn refused(text: str) -> bool {
@@ -86,6 +86,6 @@ test "any IPv4 prefix agrees with plain arithmetic, and random text never traps"
         let want = bits == 0 || ((base ^ other).to_u64() >> (32 - bits)) == 0
         let _ = (try parse(t.ascii(24))).is_ok()
         let b = parse("$text/$bits") catch { BadCidr {} => return false }
-        b.contains(.V4(std.sys.Ipv4Addr { addr: other })) == want
+        allows([b], .V4(std.sys.Ipv4Addr { addr: other })) == want
     }
 }

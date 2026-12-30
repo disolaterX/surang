@@ -106,6 +106,37 @@ limit = "5MB"
   ten wrong passwords in a minute an address has to wait for that minute to end.
 - Visitors to TCP and UDP tunnels are not encrypted by surang between them and the relay. HTTPS is.
 
+## Compared with others
+
+| | surang | [ngrok](https://ngrok.com) free | ngrok pay-as-you-go | [frp](https://github.com/fatedier/frp) |
+| --- | --- | --- | --- | --- |
+| Runs on | your server | their service | their service | your server |
+| Price | your server's | $0 | from $20 a month | your server's |
+| Traffic | your server's | 1 GB a month | 5 GB, then $0.10 a GB | your server's |
+| Tunnels at once | 256 per client | 3 | no limit | no limit |
+| Your own domain | yes | no | yes | yes |
+| Warning page for web visitors | no | yes | no | no |
+| TCP | yes | after adding a card | yes | yes |
+| UDP | yes | no | no | yes |
+| OAuth login for visitors | no | 3 people a month | yes | no |
+| Someone else keeps it running | no | yes | yes | no |
+
+ngrok's numbers are from its [pricing](https://ngrok.com/pricing) and
+[limits](https://ngrok.com/docs/pricing-limits/free-plan-limits) pages on 31 December 2026. Choose ngrok if you do not
+want to look after a server.
+
+Speed against the two that run on your own server, both ends on one machine, higher is better in the first four rows:
+
+| | surang | frp 0.73.0 | hemo 0.2.0, not encrypted |
+| --- | ---: | ---: | ---: |
+| Requests a second, 64 connections | 128,424 | 40,438 | 91,067 |
+| One download, MB/s | 1,805 | 1,489 | 4,744 |
+| One download with 60 ms of delay, MB/s | 52 | 60 | 60 |
+| UDP packets a second | 228,847 | 45,133 | – |
+| Peak memory, server and client, MB | 9.9 + 7.6 | 51.6 + 35.1 | 33.9 + 2.3 |
+
+`bench/run.py` measures this again. Other work on the machine can double or halve a number, so compare only within one run.
+
 ## Working on it
 
 ```

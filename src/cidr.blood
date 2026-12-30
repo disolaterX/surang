@@ -79,10 +79,6 @@ priv fn holds(b: Block, a: Address) -> bool {
     b.v4 == a.v4 && (a.hi & mask(b.bits)) == b.hi && (a.lo & low_mask(b.bits)) == b.lo
 }
 
-pub fn Block.contains(b: Block, ip: std.sys.IpAddr) -> bool {
-    holds(b, unify(ip))
-}
-
 /// Whether a visitor may enter. An empty list lets everyone in.
 pub fn allows(blocks: [Block], ip: std.sys.IpAddr) -> bool {
     if blocks.len() == 0 { return true }

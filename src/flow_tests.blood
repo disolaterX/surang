@@ -101,10 +101,10 @@ test "a reader that keeps up grows to 4 MiB and no further, and gives it back on
     let pool = Pool.new(POOL)
     stream(mut f, mut pool, 20, FAST)?
     assert f.window == MAX_WINDOW
-    assert pool.free_bytes() == POOL - (MAX_WINDOW - WINDOW)
+    assert pool.free == POOL - (MAX_WINDOW - WINDOW)
     f.release(mut pool)
     f.release(mut pool)
-    assert pool.free_bytes() == POOL
+    assert pool.free == POOL
 }
 
 test "a slow stream does not grow" {
@@ -112,7 +112,7 @@ test "a slow stream does not grow" {
     let pool = Pool.new(POOL)
     stream(mut f, mut pool, 20, KEEPS_UP + 1)?
     assert f.window == WINDOW
-    assert pool.free_bytes() == POOL
+    assert pool.free == POOL
 }
 
 test "a reader that leaves bytes behind does not grow" {
@@ -135,12 +135,12 @@ test "growth stops when the shared pool is empty" {
     assert a.window == WINDOW * 2
     stream(mut b, mut pool, 20, FAST)?
     assert b.window == WINDOW * 2
-    assert pool.free_bytes() == 0
+    assert pool.free == 0
     a.release(mut pool)
     stream(mut b, mut pool, 20, FAST)?
     assert b.window == WINDOW * 2
     b.release(mut pool)
-    assert pool.free_bytes() == WINDOW * 2
+    assert pool.free == WINDOW * 2
 }
 
 test "after the peer's End no credit goes back and more data is a bad frame" {
@@ -189,7 +189,7 @@ test "two honest sides never overrun, never stall and conserve credit" {
         let a = Flow.new(2)
         let b = Flow.new(2)
         let pool = Pool.new(t.pick(1_000_000))
-        let start = pool.free_bytes()
+        let start = pool.free
         let data = zeros(70000)
         let now: u64 = 1
         let link: u64 = 0
@@ -208,13 +208,13 @@ test "two honest sides never overrun, never stall and conserve credit" {
             let more = credit_in(back) catch { surang.wire.BadFrame {} => return false }
             if more > 0 && (try a.credited(more.to_u32())).is_err() { return false }
             if a.credit + link != b.budget { return false }
-            if b.window > MAX_WINDOW || pool.free_bytes() + b.window - WINDOW != start { return false }
+            if b.window > MAX_WINDOW || pool.free + b.window - WINDOW != start { return false }
         }
         let back = std.bytes.Bytes.new()
         if (try b.received(link)).is_err() { return false }
         b.drained(b.held(), now, mut pool, mut back)
         let last = credit_in(back) catch { surang.wire.BadFrame {} => return false }
         b.release(mut pool)
-        a.credit + last > 0 && pool.free_bytes() == start
+        a.credit + last > 0 && pool.free == start
     }
 }
