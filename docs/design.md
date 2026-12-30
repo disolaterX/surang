@@ -151,3 +151,44 @@ port = 20002
 allow = ["203.0.113.0/24"]
 limit = "5MB"
 ```
+
+## Entry points
+
+`main` parses arguments and calls one of these. Both run until a signal or a fatal error and answer the exit code.
+
+```blood
+namespace surang.relay
+pub struct Options {
+    pub domain: str
+    pub token: str
+    pub link: std.sys.SocketAddr
+    pub cert: str
+    pub key: str
+    pub http: Option<std.sys.SocketAddr>
+    pub https: Option<std.sys.SocketAddr>
+    pub behind_proxy: bool
+    pub first_port: u16
+    pub last_port: u16
+    pub status: Option<std.sys.SocketAddr>
+    pub max_streams: u64
+}
+pub fn run(options: Options) -> u8
+
+namespace surang.client
+pub struct Tunnel { pub spec: surang.wire.Spec, pub target_host: str, pub target_port: u16 }
+pub struct Reach { pub name: str, pub key: str, pub local_port: u16 }
+pub struct Options {
+    pub relay_host: str
+    pub relay_port: u16
+    pub ca: Option<str>
+    pub token: str
+    pub tunnels: Vec<Tunnel>
+    pub reaches: Vec<Reach>
+    pub inspect: Option<u16>
+}
+pub fn run(options: Options) -> u8
+```
+
+`cert`, `key` and `ca` are file paths. Without `http` and `https` addresses the relay serves TCP, UDP and private tunnels only.
+HTTP addresses are announced as `https://` when `https` is set or `behind_proxy` is on, `http://` otherwise.
+A client whose `Spec` has a `flaw` says so and exits 2 before it dials.

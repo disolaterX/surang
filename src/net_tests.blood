@@ -389,6 +389,7 @@ test "a packet to nobody does not stop the socket" {
                 for _ in 0..5 {
                     let _ = l.send(guest, .None, std.bytes.of_str("anyone").view_of())
                     l.wait(TICK)?
+                    while l.next() is .Some(_) {}
                     assert l.receive(guest, mut into) is .None
                 }
                 let back = l.bind_packets(std.sys.SocketAddr.localhost(port))?
@@ -396,6 +397,7 @@ test "a packet to nobody does not stop the socket" {
                 assert l.send(guest, .None, std.bytes.of_str("again").view_of())
                 for _ in 0..20 {
                     l.wait(TICK)?
+                    while l.next() is .Some(_) {}
                     if l.receive(back, mut into) is .Some(_) { break }
                 }
                 assert into.len() > 0
