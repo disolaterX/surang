@@ -36,6 +36,88 @@ https://demo.tunnel.example.com -> localhost:3000
 The link between client and relay is one TLS 1.3 connection. The client always checks the relay's certificate, and
 there is no switch to turn that off.
 
+## Install
+
+Take the program for your system from the [releases](https://github.com/disolaterX/surang/releases), or build it with
+[Blood](https://github.com/anomalyco/blood) 0.0.28:
+
+```
+git clone https://github.com/disolaterX/surang && cd surang
+blood build --release -o surang
+```
+
+It runs on macOS and on Linux with glibc.
+
+### The server
+
+You need a domain with two DNS records, `tunnel.example.com` and `*.tunnel.example.com`, both pointing at the server,
+and a certificate that covers both names. Open port 7000 for clients, 80 and 443 for visitors, and 20000 to 20099 (TCP
+and UDP) for the tunnels that need a port of their own.
+
+```
+surang token > token && chmod 600 token
+surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem --token-file token \
+  --http 0.0.0.0:80 --https 0.0.0.0:443
+```
+
+If nginx already has ports 80 and 443, `deploy/install.sh` puts surang behind it as a systemd service, and
+`deploy/uninstall.sh` removes exactly what it added. Try `deploy/install.sh --dry-run` first.
+
+### Your machine
+
+Copy the token over, then put this in `~/.config/surang/surang.toml`:
+
+```toml
+relay = "tunnel.example.com"
+token_file = "~/.config/surang/token"
+```
+
+## Use
+
+```
+surang http 3000 demo                       https://demo.tunnel.example.com
+surang http 3000 demo --inspect 4040        see and replay requests on http://localhost:4040
+surang tcp 22                               a public port for SSH
+surang udp 9000 20002                       public UDP port 20002
+surang private 5432 db --key-file db.key    a database only your team can reach
+surang reach db 5432 --key-file db.key      and how they reach it
+```
+
+`surang up` starts every tunnel that `surang.toml` lists, and `surang check` says what that would be:
+
+```toml
+[tunnel.demo]
+http = 3000
+
+[tunnel.game]
+udp = 9000
+port = 20002
+allow = ["203.0.113.0/24"]
+limit = "5MB"
+```
+
+`surang help COMMAND` lists the options.
+
+## Good to know
+
+- A name or port is held for two minutes after its client is gone, then anyone with the token can take it.
+- Everyone with the token can open tunnels. There is one token per relay.
+- `--login` does not slow down guessing, so choose a long password. Other users of your machine can see it in the
+  process list; in `surang.toml` they cannot.
+- Every visitor uses an open file on your machine. macOS allows 256 by default, about 200 visitors at once;
+  `ulimit -n 4096` raises that.
+- Visitors to TCP and UDP tunnels are not encrypted by surang between them and the relay. HTTPS is.
+
+## Working on it
+
+```
+blood check && blood lint && blood test     the checks
+python3 tests/smoke.py ./surang             the whole program, both ends
+lab/run.sh test                             the same on Linux, in Docker
+```
+
+[docs/design.md](docs/design.md) describes the protocol and how the parts fit.
+
 ## Thanks
 
 [hemo](https://github.com/KartikLabhshetwar/hemo) showed that a tunnel in Blood can be tiny and fast, and

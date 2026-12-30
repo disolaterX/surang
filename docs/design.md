@@ -109,7 +109,8 @@ allows keep-alive. Idle streams live 3 s. A request without a body (`GET`, `HEAD
 first answer byte is sent again on a new stream, once.
 
 `Upgrade` answers (101) turn both directions into raw bytes. `X-Forwarded-For`, `-Proto` and `-Host` are set by the
-relay. A visitor's own copies are dropped unless the relay runs behind a proxy (`--behind-proxy`).
+relay. A visitor's own copies, `X-Real-IP` and `Forwarded` are dropped. Behind a proxy
+(`--behind-proxy`) `X-Forwarded-For` is kept, and its last address counts as the visitor's.
 
 ## Command line
 
