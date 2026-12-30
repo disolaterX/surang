@@ -1,0 +1,6 @@
+/surang
+/dist/
+.blood/
+__pycache__/
+*.dSYM/
+/lab/out/

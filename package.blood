@@ -1,0 +1,14 @@
+Package {
+    name: "surang"
+    version: "0.1.0"
+    entry: "surang.main"
+    toolchain: "0.0.28"
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Stdio]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] },
+        Dep { name: "toml", source: .Blood },
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+    ffi: Ffi {}
+}
