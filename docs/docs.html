@@ -8,10 +8,10 @@
 <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
 <link rel="stylesheet" href="style.css">
 </head>
-<body class="">
+<body>
 <div class="wrap">
 <header class="top">
-  <a href="./"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/surang-dark.svg"><img src="assets/surang-light.svg" alt="surang" width="127" height="38"></picture></a>
+  <a href="./"><img src="assets/surang-dark.svg" alt="surang" width="127" height="38"></a>
   <a href="docs.html">Docs</a>
   <a href="https://github.com/disolaterX/surang">GitHub</a>
 </header>
@@ -42,14 +42,17 @@
 <h3>Get a certificate</h3>
 <p>It has to cover both names, which needs a DNS challenge. certbot has an add-on for most DNS providers. With Cloudflare on Debian, first put an API token that may edit this domain's DNS in <code>/root/cloudflare.ini</code>, as <code>dns_cloudflare_api_token = ...</code>, readable only by root. Then:</p>
 <div class="code"><pre>sudo apt install certbot python3-certbot-dns-cloudflare
-sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/cloudflare.ini \
+sudo certbot certonly --dns-cloudflare \
+  --dns-cloudflare-credentials /root/cloudflare.ini \
   --cert-name tunnel.example.com -d tunnel.example.com -d '*.tunnel.example.com'</pre></div>
 
 <h3>Install the relay</h3>
 <p>Look first. This prints every change and makes none:</p>
-<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- --domain tunnel.example.com --dry-run</pre></div>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
+  sudo bash -s -- --domain tunnel.example.com --dry-run</pre></div>
 <p>Then install:</p>
-<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- --domain tunnel.example.com</pre></div>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
+  sudo bash -s -- --domain tunnel.example.com</pre></div>
 <p>It adds a service and one nginx site, and reloads nginx once. Your other sites are not edited. If a step fails, it puts everything back. The relay may use half a processor core and 256 MB of memory.</p>
 <div class="scroll"><table>
   <thead><tr><th>Option</th><th>Default</th><th>What it is</th></tr></thead>
@@ -68,8 +71,8 @@ sudo certbot certonly --dns-cloudflare --dns-cloudflare-credentials /root/cloudf
 <h3>A server without nginx</h3>
 <p>The relay can answer visitors itself:</p>
 <div class="code"><pre>surang token > token && chmod 600 token
-surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem --token-file token \
-  --http 0.0.0.0:80 --https 0.0.0.0:443</pre></div>
+surang relay --domain tunnel.example.com --cert fullchain.pem --key privkey.pem \
+  --token-file token --http 0.0.0.0:80 --https 0.0.0.0:443</pre></div>
 
 <h2 id="machine">Your machine</h2>
 <p>For macOS 15 or newer, and Linux with glibc 2.34 or newer (Debian 12, Ubuntu 22.04). It goes to <code>~/.local/bin</code> and does not need root.</p>
@@ -142,8 +145,10 @@ limit = "5MB"</pre></div>
 
 <h3>From your server</h3>
 <p>See what would go, then remove it:</p>
-<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- uninstall --dry-run
-curl -fsSL https://surang.disolaterx.com/server.sh | sudo bash -s -- uninstall</pre></div>
+<div class="code"><pre>curl -fsSL https://surang.disolaterx.com/server.sh |
+  sudo bash -s -- uninstall --dry-run
+curl -fsSL https://surang.disolaterx.com/server.sh |
+  sudo bash -s -- uninstall</pre></div>
 <p>It removes only what the install added, and stops if you changed one of those files.</p>
 <p class="note">Do this before you delete the certificate. nginx does not start with a site whose certificate is gone.</p>
 <p>You added these yourself, so remove them yourself if you no longer need them:</p>
