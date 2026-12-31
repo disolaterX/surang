@@ -21,8 +21,7 @@ https://demo.tunnel.example.com -> localhost:3000
 `surang http`, `tcp` or `udp` next to whatever you want to show. No account, no third party, no limits but your own.
 
 > [!WARNING]
-> Version 0.1. It is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha, and
-> nobody has audited either. Use it for development, demos and your own machines first.
+> Version 0.1. It is written in [Blood](https://github.com/anomalyco/blood), a language that is itself pre-alpha.
 
 ## What it does
 
