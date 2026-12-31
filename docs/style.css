@@ -51,7 +51,7 @@ h1 { font-size: clamp(44px, 6.3vw, 84px); line-height: .95; letter-spacing: -.05
 .card p { margin-top: 10px; color: var(--soft); }
 .tiles, .pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; margin-top: 34px; }
 .tiles h3 { font-size: 29px; line-height: 1.15; }
-.shot { grid-column: 1 / -1; aspect-ratio: 1720 / 658; overflow: hidden; border-radius: 20px; border: 1px solid #2a5a56; }
+.shot { grid-column: 1 / -1; aspect-ratio: 1720 / 1012; overflow: hidden; border-radius: 20px; border: 1px solid #2a5a56; }
 .shot img { width: 100%; height: auto; display: block; }
 .film { display: block; width: 100%; height: auto; margin-top: 34px; border-radius: 20px; background: var(--card); }
 .gold { background: var(--gold); color: var(--on-gold); }
@@ -122,7 +122,7 @@ footer.wrap { padding-top: 104px; padding-bottom: 56px; color: var(--soft); font
   .tiles, .pair, .also { grid-template-columns: minmax(0, 1fr); }
   .also { gap: 26px; margin: 34px 0 0; }
   .card { padding: 24px; }
-  .shot { aspect-ratio: auto; height: 291px; }
+  .shot { aspect-ratio: auto; height: 447px; }
   .shot img { width: 760px; }
   .ports { grid-template-columns: minmax(0, 1fr); gap: 20px; }
   p code { font-size: 13px; }
@@ -139,7 +139,7 @@ footer.wrap { padding-top: 104px; padding-bottom: 56px; color: var(--soft); font
   .cmds tr { display: block; padding: 11px 0; border-bottom: 1px solid var(--line); }
 }
 @media (max-width: 560px) {
-  .shot { height: 253px; }
+  .shot { height: 409px; }
   .shot img { margin: -38px 0 0 -306px; }
   .ports li { grid-template-columns: auto 1fr auto; gap: 4px 12px; }
   .ports span { grid-column: 1 / -1; grid-row: 1; text-align: left; }
